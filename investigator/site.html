@@ -82,6 +82,8 @@ footer{padding:0 32px 40px;color:var(--soft);font-size:14px}
   <div id="st-own">
     <p class="note small" id="st-cost"></p>
     <div class="field"><label for="st-token">Server token</label><input type="password" id="st-token" autocomplete="off"></div>
+    <div class="field" id="st-key-field"><label for="st-key">Your OpenAI key, for this run only</label><input type="password" id="st-key" autocomplete="off" spellcheck="false" aria-describedby="st-key-note">
+      <p class="small soft" id="st-key-note" style="margin:6px 0 0">Kept in the server's memory while the run goes on, then gone. It is never saved. If your browser offers to remember it, say no.</p></div>
     <div class="field"><label style="font-weight:400"><input type="checkbox" id="st-agree"> I agree to spend up to $0.05</label></div>
     <p id="st-state" role="status"></p>
     <div class="row"><button class="primary" id="st-go">Start</button><button class="plain" data-close>Close</button></div>
@@ -171,7 +173,6 @@ async function load(preferred) {
   $("model").replaceChildren(el("option", {value: "", textContent: "All models"}), ...[...names].map(([value, textContent]) => el("option", {value, textContent})));
   $("model").value = names.has(chosen) ? chosen : "";
   $("st-model").replaceChildren(...info.models.map(m => el("option", {value: m.id, textContent: m.name})));
-  if (!info.paid_allowed) $("st-model").value = "claude-code";
   const shown = drawList(), first = shown.find(r => r.id === preferred) || shown[0];
   if (first) show(first.id);
   else $("report").replaceChildren(el("h2", {textContent: "No investigations yet"}), el("p", {textContent: "They appear here after you put a run on the website from the admin app, or save one from Claude Code."}));
@@ -181,16 +182,19 @@ function drawStart() {
   const model = info.models.find(m => m.id === $("st-model").value) || {};
   const ticket = $("st-ticket").value.trim().toUpperCase() || "T427839";
   $("st-own").hidden = model.how !== "server"; $("st-mcp").hidden = model.how !== "claude-code";
-  $("st-cost").textContent = info.paid_allowed ? "Costs about 1 cent of the owner's OpenAI credit and takes about 4 minutes." : "Paid AI is switched off on this server, so nothing can be spent by accident. The owner can set ALLOW_PAID to true on Render.";
-  $("st-go").disabled = !(info.paid_allowed && $("st-agree").checked && $("st-token").value && /^T\d{1,8}$/.test(ticket));
+  $("st-cost").textContent = "Costs about 1 cent of OpenAI credit, at most 5, and takes about 4 minutes.";
+  $("st-key-field").hidden = info.paid_allowed;
+  $("st-go").disabled = !((info.paid_allowed || $("st-key").value.trim()) && $("st-agree").checked && $("st-token").value && /^T\d{1,8}$/.test(ticket));
   $("st-prompt").textContent = `Use only the incidents tools. Don't use list_reports or get_report, and don't read files or other connections. Read ticket ${ticket} first with as_of "opened": the answer shows when it was opened. From then on act as if it is that moment, and pass that time as as_of in every call. Find out what was broken, where, since when, what changed before it, and the possible causes with how sure you are. Then save the result with save_report.`;
 }
 async function begin() {
   const ticket = $("st-ticket").value.trim().toUpperCase(), headers = {Authorization: `Bearer ${$("st-token").value.trim()}`, "Content-Type": "application/json"};
+  const key = $("st-key").value.trim();
+  $("st-key").value = "";  // not needed on the page any more
   const say = (text, bad) => { $("st-state").textContent = text; $("st-state").className = bad ? "bad" : ""; };
   $("st-go").disabled = true; say("Starting");
   try {
-    await get("/investigations", {method: "POST", headers, body: JSON.stringify({ticket, paid: true, approve_cost_usd: 0.05, model: $("st-model").value})});
+    await get("/investigations", {method: "POST", headers: key ? {...headers, "X-AI-Key": key} : headers, body: JSON.stringify({ticket, paid: true, approve_cost_usd: 0.05, model: $("st-model").value})});
     for (;;) {
       await new Promise(done => setTimeout(done, 4000));
       const now = await get(`/investigations/${ticket}`, {headers});
@@ -203,7 +207,7 @@ async function begin() {
 }
 $("model").onchange = () => { const shown = drawList(); if (shown.length && !shown.some(r => r.id === open)) show(shown[0].id); };
 $("new").onclick = () => { drawStart(); $("start").showModal(); };
-for (const id of ["st-ticket", "st-model", "st-agree", "st-token"]) $(id).oninput = drawStart;
+for (const id of ["st-ticket", "st-model", "st-agree", "st-token", "st-key"]) $(id).oninput = drawStart;
 $("st-go").onclick = begin;
 $("st-copy").onclick = async () => { try { await navigator.clipboard.writeText($("st-prompt").textContent); $("st-copy").textContent = "Copied"; setTimeout(() => $("st-copy").textContent = "Copy", 1800); } catch { getSelection().selectAllChildren($("st-prompt")); } };
 document.querySelectorAll("[data-close]").forEach(b => b.onclick = () => b.closest("dialog").close());

@@ -224,7 +224,7 @@ def exam_tickets():
     return json.loads(EXAM.read_text(encoding="utf-8")) if EXAM.exists() else []
 
 
-def start_exam(tickets, paid=False, approved=False, max_steps=20, max_cost=0.05, folder=RUNS, purpose="Exam", pause=1.0):
+def start_exam(tickets, paid=False, approved=False, max_steps=20, max_cost=0.05, folder=RUNS, purpose="Exam", pause=1.0, key=None):
     """Runs the tickets one by one in the background. One that fails does not end the exam. Stop ends all of it."""
     if paid and not approved:
         raise PermissionError("A person must approve the spending first")
@@ -238,7 +238,7 @@ def start_exam(tickets, paid=False, approved=False, max_steps=20, max_cost=0.05,
         while queue:
             ticket = queue[0]
             try:
-                run = start(ticket, opened_at(ticket), paid, approved, max_steps=max_steps, max_cost=max_cost, folder=folder, purpose=purpose)
+                run = start(ticket, opened_at(ticket), paid, approved, max_steps=max_steps, max_cost=max_cost, folder=folder, purpose=purpose, key=key)
             except Exception as problem:  # such as a ticket that cannot be read
                 skipped[ticket] = tracing.hide(f"{type(problem).__name__}: {str(problem)[:300]}")
             else:
@@ -258,8 +258,9 @@ def start_exam(tickets, paid=False, approved=False, max_steps=20, max_cost=0.05,
 skipped = {}  # ticket: why it could not start
 
 
-def start(ticket, as_of, paid=False, approved=False, keep=False, max_steps=20, max_cost=0.05, folder=RUNS, purpose="", say=None, model=None):
-    """Starts a run in the background and returns it at once. keep=True saves it in DATABASE_URL."""
+def start(ticket, as_of, paid=False, approved=False, keep=False, max_steps=20, max_cost=0.05, folder=RUNS, purpose="", say=None, model=None, key=None):
+    """Starts a run in the background and returns it at once. keep=True saves it in DATABASE_URL.
+    key: the key of the AI company for this run only. It stays in memory, is never written down, and is gone when the run ends."""
     global current
     if paid and not approved:
         raise PermissionError("A person must approve the spending first")
@@ -270,11 +271,11 @@ def start(ticket, as_of, paid=False, approved=False, keep=False, max_steps=20, m
             raise RuntimeError("Another run is still going")
         current = Run(ticket, as_of, paid, max_steps, max_cost, folder, purpose)
         current.chosen_model = model or os.environ.get("AI_MODEL", CHEAPEST)
-    threading.Thread(target=_work, args=(current, keep, say or (lambda _: None)), daemon=True).start()
+    threading.Thread(target=_work, args=(current, keep, say or (lambda _: None), key), daemon=True).start()
     return current
 
 
-def _work(run, keep, say):
+def _work(run, keep, say, key=None):
     def tell(text):
         run.note("said", text=str(text).strip())
         say(text)
@@ -286,8 +287,10 @@ def _work(run, keep, say):
         http = web_client()
         if run.paid:
             tier = os.environ.get("AI_TIER", "flex")
-            model = Model(run.chosen_model, tier)
-            checker = Model(os.environ.get("AI_CHECKER", CHEAPEST), tier)
+            options = {"api_key": key} if key else {}
+            model = Model(run.chosen_model, tier, **options)
+            # A key only works at its own company, so with a typed key the same model also does the checking.
+            checker = Model(run.chosen_model if key else os.environ.get("AI_CHECKER", CHEAPEST), tier, **options)
         else:
             tier, model = "", Rehearsal(run.as_of)
             checker = model

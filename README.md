@@ -23,7 +23,8 @@ builds on the earlier report.
 
 ## Online version: web API and MCP
 
-One server with two doors to the same tools. Every request needs the `SERVER_TOKEN`, and paid AI stays off unless `ALLOW_PAID=true`.
+One server with two doors to the same tools. Every request needs the `SERVER_TOKEN`, and a paid run needs an OpenAI key
+that is typed in for that run. The key stays in memory and is never saved.
 
     python -m investigator serve          # then open http://localhost:8000/docs
 

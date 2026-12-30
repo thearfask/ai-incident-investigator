@@ -23,7 +23,7 @@ from typing import Annotated, Literal
 
 import anyio
 import httpx
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPBearer
 from mcp import types
@@ -46,7 +46,9 @@ _one_tool_at_a_time = threading.Lock()  # Wikimedia asks for gentle use, so requ
 
 
 def paid_allowed():
-    return os.environ.get("ALLOW_PAID", "").strip().lower() == "true"
+    """Paid AI needs two things from the owner: ALLOW_PAID=true, and the key of the AI company."""
+    key = f"{server_models()[0].split(':')[0].upper()}_API_KEY"  # openai:gpt-6-luna needs OPENAI_API_KEY
+    return os.environ.get("ALLOW_PAID", "").strip().lower() == "true" and bool(os.environ.get(key, "").strip())
 
 
 def moment(text, ticket=None):
@@ -152,11 +154,11 @@ def server_models():
     return [m.strip() for m in os.environ.get("AI_MODELS", os.environ.get("AI_MODEL", CHEAPEST)).split(",") if m.strip()]
 
 
-def begin(ticket, as_of=None, paid=False, approve_cost_usd=0.0, model=None):
+def begin(ticket, as_of=None, paid=False, approve_cost_usd=0.0, model=None, key=None):
     """Starts an investigation in the background. Money is only spent if the server allows it and the caller names an amount."""
     most = min(float(os.environ.get("MAX_COST", 0.05)), approve_cost_usd)
-    if paid and not paid_allowed():
-        raise PermissionError("Paid AI is switched off on this server")
+    if paid and not key and not paid_allowed():
+        raise PermissionError("This server has no AI key of its own. Send yours for this run in the header X-AI-Key")
     if model and model not in server_models():
         raise PermissionError(f"This server can use: {', '.join(server_models())}")
     if paid and most < 0.01:
@@ -165,7 +167,7 @@ def begin(ticket, as_of=None, paid=False, approve_cost_usd=0.0, model=None):
         raise PermissionError(f"All runs together may cost ${watch.total_limit():.2f}, and this one could go over")
     keep = paid and bool(os.environ.get("DATABASE_URL"))
     run = watch.start(ticket, moment(as_of, ticket), paid=paid, approved=paid, keep=keep, max_cost=most if paid else 0.05, purpose="Started online",
-                      model=model or server_models()[0])
+                      model=model or server_models()[0], key=key)
     if paid:
         threading.Thread(target=show_when_done, args=(run,), daemon=True).start()
     return run
@@ -400,10 +402,11 @@ def create_app():
         return {"evidence": answer}
 
     @app.post("/investigations", status_code=202, dependencies=locked)
-    def new_investigation(asked: NewInvestigation):
-        """Starts one investigation. It takes a few minutes: ask GET /investigations/{ticket} how far it is."""
+    def new_investigation(asked: NewInvestigation, x_ai_key: Annotated[str | None, Header(max_length=300)] = None):
+        """Starts one investigation. It takes a few minutes: ask GET /investigations/{ticket} how far it is.
+        X-AI-Key is your own key of the AI company. It is only kept in memory while this run goes on, and never saved or logged."""
         try:
-            return outline(begin(asked.ticket, asked.as_of, asked.paid, asked.approve_cost_usd, asked.model))
+            return outline(begin(asked.ticket, asked.as_of, asked.paid, asked.approve_cost_usd, asked.model, (x_ai_key or "").strip() or None))
         except PermissionError as problem:
             raise HTTPException(403, str(problem)) from problem
         except ToolError as problem:

@@ -13,7 +13,7 @@ services:
         value: 3.13.5
       - key: SERVER_TOKEN        # Render makes this up. Copy it from the Environment page
         generateValue: true
-      - key: ALLOW_PAID          # nobody can spend money until you change this to true and add OPENAI_API_KEY
+      - key: ALLOW_PAID          # false: a paid run needs a key that is typed in for that run. Best left like this
         value: "false"
       - key: MAX_COST
         value: "0.05"

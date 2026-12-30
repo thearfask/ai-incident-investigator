@@ -369,7 +369,10 @@ class ServerTest(unittest.TestCase):
     def test_nobody_can_spend_money_by_accident(self):
         paid = {"ticket": "T427839", "paid": True, "approve_cost_usd": 0.05}
         self.assertEqual(self.web.post("/investigations", json=paid).status_code, 403)
-        with mock.patch.dict(os.environ, {"ALLOW_PAID": "true"}):
+        with mock.patch.dict(os.environ, {"ALLOW_PAID": "true", "OPENAI_API_KEY": ""}):  # from a real case: allowed, but there was no key
+            self.assertFalse(self.web.get("/public/info").json()["paid_allowed"])
+            self.assertEqual(self.web.post("/investigations", json=paid).status_code, 403)
+        with mock.patch.dict(os.environ, {"ALLOW_PAID": "true", "OPENAI_API_KEY": "sk-test"}):
             self.assertEqual(self.web.post("/investigations", json={**paid, "approve_cost_usd": 0}).status_code, 403)
             self.assertEqual(self.web.post("/investigations", json={**paid, "approve_cost_usd": 5}).status_code, 422)
             with mock.patch.object(self.server, "with_store", lambda work: 0.97):  # the files are gone after a restart, the database remembers
@@ -394,10 +397,31 @@ class ServerTest(unittest.TestCase):
             self.addCleanup(patch.stop)
         return store
 
+    def test_a_typed_key_is_used_for_one_run_and_written_nowhere(self):
+        key, used, store = "sk-proj-typed1234567890abcdefXYZ", [], self.with_database()
+        class Paid(FakeAI):
+            def ask(self, *question):
+                raise ValueError(f"Incorrect API key provided: {key}")  # the worst case: the error repeats it
+        def model(name, tier, **options):
+            used.append((name, options))
+            return Paid([])
+        body = {"ticket": "T427839", "paid": True, "approve_cost_usd": 0.05}
+        self.assertEqual(self.web.post("/investigations", json=body).status_code, 403)
+        with mock.patch.object(watch, "Model", model), self.assertLogs(level="DEBUG") as logs:
+            reply = self.web.post("/investigations", json=body, headers={"X-AI-Key": f" {key} "})
+            self.assertEqual(reply.status_code, 202)
+            answers = reply.text + json.dumps(self.finished())
+        self.assertEqual([options for _, options in used], [{"api_key": key}] * 2)
+        run = watch.current
+        everywhere = answers + str(logs.output) + run.file.read_text() + str(vars(run)) + str([vars(store)[n] for n in ("cases", "versions_", "steps_", "evidence_", "replies", "published_")])
+        self.assertNotIn(key, everywhere)
+        self.assertNotIn(key, str(dict(os.environ)))
+        self.assertEqual(tracing.hide("provided: sk-proj-********************wXYZ. A disk-1234567890123456789 stays"), "provided: [AI key]. A disk-1234567890123456789 stays")
+
     def test_the_website_shows_only_what_was_put_there(self):
         store, nobody = self.with_database(), {"Authorization": ""}
         self.assertEqual(self.web.get("/public/runs", headers=nobody).json(), [])
-        with mock.patch.dict(os.environ, {"ALLOW_PAID": "true"}):
+        with mock.patch.dict(os.environ, {"ALLOW_PAID": "true", "OPENAI_API_KEY": "sk-test"}):
             self.assertEqual(self.web.post("/investigations", json={"ticket": "T427839", "paid": True, "approve_cost_usd": 0.05, "model": "other"}).status_code, 403)
             self.web.post("/investigations", json={"ticket": "T427839", "paid": True, "approve_cost_usd": 0.05})
             self.finished()

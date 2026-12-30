@@ -49,14 +49,13 @@ WHEN = {"placeholder": "Empty: when the ticket was opened",
 
 
 def openai_key():
-    """Reads the file again, so that switching the key on or off needs no restart."""
-    key = dotenv_values(ENV).get("OPENAI_API_KEY")
-    if key:
-        os.environ["OPENAI_API_KEY"] = key
-    else:
-        os.environ.pop("OPENAI_API_KEY", None)
-        st.warning("OPENAI_API_KEY is switched off in .env, so GPT cannot be used.")
-    return key
+    """The key from .env, or one that you type in for now. A typed key is kept in memory only, and is gone when you close or reload the page."""
+    saved = dotenv_values(ENV).get("OPENAI_API_KEY")  # read again, so that a change needs no restart
+    if saved:
+        st.caption("Uses the OpenAI key in .env. Delete it there to type it in here instead.")
+        return saved
+    os.environ.pop("OPENAI_API_KEY", None)
+    return st.text_input("Your OpenAI key", type="password", key="typed_key", help="Only kept in memory, never written to a file. If the browser offers to remember it, say no.").strip()
 
 
 def budget_note():
@@ -105,7 +104,7 @@ def new_run():
     moment = st.text_input("Pretend it is (UTC)", **WHEN)
     paid = st.radio("Who thinks?", ["A script, free", "GPT, paid"], help="The script uses every tool once on the real systems. Use it to check that everything works.") == "GPT, paid"
     max_steps = st.slider("Most tool calls allowed", 5, 30, 20, help="Each question to a website system counts as one.")
-    max_cost, approved, ready, purpose = 0.05, False, True, ""
+    max_cost, approved, ready, purpose, key = 0.05, False, True, "", None
     if paid:
         max_cost = st.slider("Most money allowed", 0.01, 0.10, 0.05, 0.01, format="$%.2f")
         key, runs = openai_key(), watch.all_runs()
@@ -123,7 +122,7 @@ def new_run():
     keep = st.toggle("Save in Neon", help="On: an unfinished run of the same ticket and time is continued. Off: always starts from zero, and nothing goes to your database. Either way, the run is kept as a file in data/runs.")
     if st.button("Start", type="primary", icon=":material/play_arrow:", disabled=not (ready and ticket), width="stretch", on_click=forget_opened):
         try:
-            watch.start(ticket, moment_of(ticket, moment), paid, approved, keep, max_steps, max_cost, purpose=purpose)
+            watch.start(ticket, moment_of(ticket, moment), paid, approved, keep, max_steps, max_cost, purpose=purpose, key=key)
         except Exception as problem:
             st.error(tracing.hide(f"Could not start: {problem}")[:600])
         else:
@@ -522,7 +521,7 @@ def exam_page():
         agreed = st.checkbox(f"I agree to spend up to about \\${0.05 * len(chosen):.2f}", key=f"exam{count}-{group}")
         if st.button(f"Run {len(chosen)} tickets", type="primary", disabled=not (key and agreed), width="stretch"):
             try:
-                watch.start_exam(chosen, paid=True, approved=agreed, purpose=f"Exam, {group} tickets")
+                watch.start_exam(chosen, paid=True, approved=agreed, purpose=f"Exam, {group} tickets", key=key)
             except Exception as problem:
                 st.error(tracing.hide(f"Could not start: {problem}")[:600])
             else:

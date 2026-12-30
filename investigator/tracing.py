@@ -16,6 +16,8 @@ AI_NAMES = {"investigate": "decide-next-question", "write": "write-report", "che
 SECRETS = ("PHABRICATOR_TOKEN", "OPENAI_API_KEY", "SERVER_TOKEN", "DATABASE_URL", "LANGFUSE_SECRET_KEY", "CONTACT_EMAIL")
 EMAIL = re.compile(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 
+AI_KEY = re.compile(r"(?<![A-Za-z0-9])sk-[\w*-]{16,}")  # also a key that was typed in for one run, and the half-hidden one in an error of OpenAI
+
 
 def enabled():
     return bool(os.environ.get("LANGFUSE_PUBLIC_KEY") and os.environ.get("LANGFUSE_SECRET_KEY"))
@@ -28,7 +30,7 @@ def hide(text):
         if secret and len(secret) >= 6:  # a very short value would blank out ordinary words
             # Traces hold JSON, where some characters of a key may be written differently.
             text = text.replace(secret, f"[{name}]").replace(json.dumps(secret)[1:-1], f"[{name}]")
-    return EMAIL.sub("[email]", text)
+    return EMAIL.sub("[email]", AI_KEY.sub("[AI key]", text))
 
 
 def _mask(*, params):
