@@ -1,7 +1,7 @@
 # AI Incident Investigator
 
 When a system breaks, an engineer opens dashboards, deployment logs and code changes one by one to find out what happened.
-This project does that first hour. Give it a [Wikimedia](https://phabricator.wikimedia.org) incident ticket: an AI decides which systems to
+This project tries to help with that first hour. Give it a [Wikimedia](https://phabricator.wikimedia.org) incident ticket: an AI decides which systems to
 check, collects live evidence, and writes a first investigation where every fact links to its proof.
 
 **Live: [incident-investigator-1ruu.onrender.com](https://incident-investigator-1ruu.onrender.com)** (free server, so the first visit can take a minute)
@@ -55,7 +55,7 @@ You choose for each run:
 | Gerrit | What a code or configuration change really does, old -> new | `search_changes`, `read_change` |
 | Deployments | Who deployed, restarted or repaired what, and when | `search_deployments`, `explain_deployment` |
 
-The team makes more AI calls and has not been measured yet. The results below are from the single investigator.
+The team makes more AI calls. In the one ticket I tried with both, it cost more and was not clearly better. The test below used the single investigator.
 
 ### What it remembers
 
@@ -67,21 +67,14 @@ The team makes more AI calls and has not been measured yet. The results below ar
 
 The server keeps no conversation in its own memory. It reads the chat from Postgres for every message, so a restart loses nothing that was saved.
 
-## Results so far
+## First small test
 
-Six tickets that were never used while building it, replayed as if it was the moment each ticket was opened. Each report got up to 5 points
-by comparing it with what the engineers later wrote.
+I tried it on six tickets that were never used while building it, replayed as if it was the moment each ticket was opened. I compared each
+report with what the engineers later wrote. My own reading: four looked useful, one added little, and one pointed the wrong way. All six
+together cost about 4 cents with GPT-6 Luna.
 
-| Ticket | Score | | Ticket | Score |
-|---|---|---|---|---|
-| T442462 | 5 | | T427535 | 4 |
-| T447569 | 5 | | T422455 | 3 |
-| T411085 | 5 | | T425758 | 1 |
-
-**23 of 30**, for about 4 cents in total with GPT-6 Luna. In plain words: four were useful, one added little, and one pointed the wrong way.
-
-Read this with care: six tickets are few, one person's scoring (done with an AI assistant) is not an independent judge, and results vary:
-T442462 got 5 points in the exam and 4 in a second run.
+**This is not a success rate.** Six tickets are far too few, I judged them myself with the help of an AI assistant, and the same ticket can give
+a different report on another run. It needs many more tickets, several runs of each, and an independent judge.
 
 ## Limits
 
