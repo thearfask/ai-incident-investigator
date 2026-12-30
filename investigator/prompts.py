@@ -112,6 +112,81 @@ Read measurements with care:
 
 {RULES}"""
 
+# ---------------------------------------------------------------- The team: a lead and one specialist for each system
+
+SPECIALISTS = {
+    "ask_grafana": {
+        "title": "Grafana specialist", "tools": ("find_service", "read_metric", "take_snapshot"),
+        "asks": "Ask the Grafana specialist, who reads measurements: health, errors, restarts, memory, CPU, traffic, disks, databases",
+        "knows": """- Start with find_service if you are not sure of the exact name or of what is measured.
+- Give numbers with their unit, the site and the exact time of a change. Say what is normal, so that the lead can see what is not.
+- Compare sites or servers of the same kind. A healthy twin is as useful as a sick one.
+- Something that sits at its limit cannot rise any more, so a flat line there is not healthy. Look at restarts beside it.
+- Look at two time scales: the last days for the slow build-up, the last hours for the exact moment."""},
+    "ask_gerrit": {
+        "title": "Gerrit specialist", "tools": ("search_changes", "read_change"),
+        "asks": "Ask the Gerrit specialist, who reads code and configuration changes: what was changed, and what exactly it does",
+        "knows": """- A title says little. Open the change, and report the values that differ as old -> new, with any warning comment beside them.
+- If a part is not shown, ask for that file or search for a word in it.
+- Service settings are usually in operations/deployment-charts, servers in operations/puppet, wikis in operations/mediawiki-config.
+- Merged is not the same as live. Say when it was merged, and that the deployment log must show when it went live.
+- "Nothing found" can mean that the project name is wrong. Say so."""},
+    "ask_deployments": {
+        "title": "Deployment specialist", "tools": ("search_deployments", "explain_deployment"),
+        "asks": "Ask the deployment specialist, who reads the log of everything that people deployed, restarted or repaired",
+        "knows": """- Many actions touch a service without naming it. For the hours before a problem, also search without words.
+- For a deployment of the service, use explain_deployment to see which changes went live with it for the first time.
+- Report who did what, where (which site) and at what time. The same action in two sites is useful to know.
+- The log only holds what people wrote down. An empty answer is not proof that nothing happened."""},
+}
+
+TEAM = """
+
+You lead a team, and you do not use the systems yourself. Each specialist reads one kind of system for you. A specialist sees the ticket and
+your question, and nothing else. So ask one precise question at a time: which service, site and period, and what would support or disprove your
+theory. Then judge the answer yourself: a specialist reports what a system shows, and you decide what it means. Let one answer lead to the next
+question, also to another specialist: a moment that Grafana shows is a period to ask the deployment specialist about, and a deployment
+names changes that the Gerrit specialist can open."""
+
+REPORT_BACK = "report_back"
+
+
+class SpecialistAnswer(BaseModel):
+    """Call this when you can answer the lead's question. It ends your work."""
+    answer: str = Field(description="The answer in a few sentences, with exact numbers, names, values and times, and evidence IDs")
+    evidence: list[EvidenceID] = Field(description="Evidence IDs that you found, only the ones that matter")
+    also_noticed: str = Field("", description="Something odd that the lead did not ask about, but should know. Otherwise empty")
+    not_found: str = Field("", description="What you could not find or see. Otherwise empty")
+
+
+SPECIALIST = f"""You are the {{title}} in a team that investigates a production incident. The lead asks you one question. Answer it with your tools, in as few
+steps as you can, usually one to three. Report what the system shows. Do not guess about the cause of the incident: the lead combines your
+answer with the others.
+
+{{knows}}
+
+{RULES}"""
+
+# ---------------------------------------------------------------- The chat about a finished investigation
+
+CHAT = f"""You talk with an engineer about one incident that was already investigated. Below are the report and the evidence it is based on.
+
+- Answer from the evidence, and name the IDs. The report can be wrong: if the evidence does not support it, or the engineer has a good point, say so.
+- Keep it short and plain: two to six sentences, or a few bullet points. Start with the answer itself. Explain technical words if asked.
+- If the evidence does not answer the question, say so. If one of your tools could answer it, ask for that tool, with the reason. The engineer
+  decides whether it may run. Never ask for a tool when the answer is already here.
+- You only know this incident, as it was at the time that is given below. For anything else, say in one sentence that this chat is only about this incident.
+- You cannot change, restart or repair anything, and you cannot send messages. You can only read and advise.
+
+{RULES}"""
+
+
+class ChatAnswer(BaseModel):
+    """Answer the engineer. Use this whenever the evidence is enough, and also to say that something cannot be known."""
+    text: str = Field(description="Your answer. Plain text, with evidence IDs such as E5 in the sentences they support")
+    evidence: list[str] = Field(description="The evidence IDs you used, such as E5 or C1")
+
+
 LOOK_FURTHER = "Not finished yet. Your conclusion was not accepted:\n{missing}\nContinue the investigation with the tools, then conclude again."
 LAST_CALL = "You have no tool calls left. Conclude now with what you have, and say what you could not check."
 

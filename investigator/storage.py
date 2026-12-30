@@ -42,7 +42,7 @@ class MemoryStore:
 
     def __init__(self):
         self.cases, self.versions_, self.steps_, self.evidence_, self.replies = {}, [], [], [], {}
-        self.published_ = {}
+        self.published_, self.conversations_ = {}, {}
         self.progress = InMemorySaver()
 
     def set_up(self):
@@ -96,9 +96,34 @@ class MemoryStore:
     def unpublish(self, view_id):
         self.published_.pop(view_id, None)
 
+    # Conversations about an investigation. Everything that was said stays here
+
+    def start_conversation(self, row):
+        self.conversations_[row["id"]] = {**plain(row), "messages": []}
+
+    def conversation(self, conversation_id):
+        found = self.conversations_.get(conversation_id)
+        return {k: v for k, v in found.items() if k != "messages"} if found else None
+
+    def conversations(self):
+        """All of them, newest first, with the number of messages and what they cost."""
+        return [{**self.conversation(i), "messages": len(c["messages"]), "cost_usd": round(sum(m["cost"] for m in c["messages"]), 6)}
+                for i, c in reversed(self.conversations_.items())][:200]
+
+    def add_message(self, conversation_id, role, body, cost=0.0):
+        said = self.conversations_[conversation_id]["messages"]
+        said.append({"number": len(said) + 1, "role": role, "cost": cost, **plain(body)})
+
+    def messages(self, conversation_id):
+        return [dict(m) for m in self.conversations_[conversation_id]["messages"]]
+
+    def delete_conversation(self, conversation_id):
+        self.conversations_.pop(conversation_id, None)
+
     def spent(self):
         """What all runs cost. A run without a report did not tell, so it counts as 5 cents, the usual limit."""
-        return sum((v["report"] or {}).get("cost", 0.05) for v in self.versions_ if v["report"] or v["status"] != "finished")
+        return sum((v["report"] or {}).get("cost", 0.05) for v in self.versions_ if v["report"] or v["status"] != "finished") \
+            + sum(m["cost"] for c in self.conversations_.values() for m in c["messages"])
 
     def checkpoints(self):
         """Where LangGraph saves the agent's progress, so a stopped run can carry on."""
@@ -197,6 +222,23 @@ CREATE TABLE IF NOT EXISTS published (
     started  DOUBLE PRECISION NOT NULL,
     view     JSONB NOT NULL
 );
+-- Everything that was said about an investigation.
+CREATE TABLE IF NOT EXISTS conversations (
+    id          TEXT PRIMARY KEY,
+    about       JSONB NOT NULL,
+    started_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS messages (
+    conversation_id  TEXT NOT NULL REFERENCES conversations ON DELETE CASCADE,
+    number           INT NOT NULL,
+    role             TEXT NOT NULL CHECK (role IN ('you', 'ai', 'request', 'tool')),
+    body             JSONB NOT NULL,
+    cost             DOUBLE PRECISION NOT NULL DEFAULT 0,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (conversation_id, number)
+);
+-- Raw replies of Wikimedia only save time when a run carries on. They are big, so they do not stay.
+DELETE FROM raw_replies WHERE fetched_at < now() - interval '2 days';
 """
 
 
@@ -278,9 +320,35 @@ class PostgresStore:
     def unpublish(self, view_id):
         self.db.execute("DELETE FROM published WHERE id = %s", (view_id,))
 
+    def start_conversation(self, row):
+        self.db.execute("INSERT INTO conversations (id, about) VALUES (%s, %s)", (row["id"], Jsonb(plain(row))))
+
+    def conversation(self, conversation_id):
+        row = self._one("SELECT about FROM conversations WHERE id = %s", conversation_id)
+        return row["about"] if row else None
+
+    def conversations(self):
+        rows = self.db.execute("""SELECT c.about, count(m.number) AS messages, COALESCE(SUM(m.cost), 0)::float AS cost_usd FROM conversations c
+                                  LEFT JOIN messages m ON m.conversation_id = c.id GROUP BY c.id ORDER BY c.started_at DESC LIMIT 200""").fetchall()
+        return [{**r["about"], "messages": r["messages"], "cost_usd": round(r["cost_usd"], 6)} for r in rows]
+
+    def add_message(self, conversation_id, role, body, cost=0.0):
+        with self._locked("conversations", conversation_id):
+            self.db.execute("""INSERT INTO messages (conversation_id, number, role, body, cost)
+                               SELECT %s, COALESCE(MAX(number), 0) + 1, %s, %s, %s FROM messages WHERE conversation_id = %s""",
+                            (conversation_id, role, Jsonb(plain(body)), cost, conversation_id))
+
+    def messages(self, conversation_id):
+        rows = self.db.execute("SELECT number, role, body, cost FROM messages WHERE conversation_id = %s ORDER BY number", (conversation_id,)).fetchall()
+        return [{"number": r["number"], "role": r["role"], "cost": r["cost"], **r["body"]} for r in rows]
+
+    def delete_conversation(self, conversation_id):
+        self.db.execute("DELETE FROM conversations WHERE id = %s", (conversation_id,))
+
     def spent(self):
         return float(self._one("""SELECT COALESCE(SUM(COALESCE((report->>'cost')::float, 0.05)), 0) AS total FROM case_versions
-                                  WHERE report IS NOT NULL OR status <> 'finished'""")["total"])
+                                  WHERE report IS NOT NULL OR status <> 'finished'""")["total"]) \
+            + float(self._one("SELECT COALESCE(SUM(cost), 0) AS total FROM messages")["total"])
 
     def save_step(self, version_id, tool, arguments, status, seconds, message=None, evidence=()):
         with self._locked("case_versions", version_id):

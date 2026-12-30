@@ -48,6 +48,10 @@ WHEN = {"placeholder": "Empty: when the ticket was opened",
         "help": "The agent sees nothing after this time, so it cannot read the fix that came later. Write now for a live ticket."}
 
 
+TEAM_HELP = ("The team has a lead and three specialists: Grafana, Gerrit and deployments. It makes more AI calls, so it costs more. "
+             "Compare both on the same ticket before you decide which one is better.")
+
+
 def openai_key():
     """The key from .env, or one that you type in for now. A typed key is kept in memory only, and is gone when you close or reload the page."""
     saved = dotenv_values(ENV).get("OPENAI_API_KEY")  # read again, so that a change needs no restart
@@ -104,7 +108,7 @@ def new_run():
     moment = st.text_input("Pretend it is (UTC)", **WHEN)
     paid = st.radio("Who thinks?", ["A script, free", "GPT, paid"], help="The script uses every tool once on the real systems. Use it to check that everything works.") == "GPT, paid"
     max_steps = st.slider("Most tool calls allowed", 5, 30, 20, help="Each question to a website system counts as one.")
-    max_cost, approved, ready, purpose, key = 0.05, False, True, "", None
+    max_cost, approved, ready, purpose, key, team = 0.05, False, True, "", None, False
     if paid:
         max_cost = st.slider("Most money allowed", 0.01, 0.10, 0.05, 0.01, format="$%.2f")
         key, runs = openai_key(), watch.all_runs()
@@ -115,6 +119,7 @@ def new_run():
             twin = None
         if twin:
             st.warning(f"You already paid for this exact run: {twin.file.stem}. Nothing in the code has changed since. Open it below for free.")
+        team = st.radio("Who investigates?", ["One investigator", "Team of specialists"], help=TEAM_HELP) == "Team of specialists"
         purpose = st.text_input("What do you want to learn from this run?", key=f"why{st.session_state.get('runs', 0)}", placeholder="Does Luna check memory?").strip()
         # The key holds a counter, so the box is empty again after every run.
         approved = st.checkbox(f"I agree to spend up to about \\${max_cost:.2f}", key=f"agree{st.session_state.get('runs', 0)}")
@@ -122,7 +127,7 @@ def new_run():
     keep = st.toggle("Save in Neon", help="On: an unfinished run of the same ticket and time is continued. Off: always starts from zero, and nothing goes to your database. Either way, the run is kept as a file in data/runs.")
     if st.button("Start", type="primary", icon=":material/play_arrow:", disabled=not (ready and ticket), width="stretch", on_click=forget_opened):
         try:
-            watch.start(ticket, moment_of(ticket, moment), paid, approved, keep, max_steps, max_cost, purpose=purpose, key=key)
+            watch.start(ticket, moment_of(ticket, moment), paid, approved, keep, max_steps, max_cost, purpose=purpose, key=key, team=team)
         except Exception as problem:
             st.error(tracing.hide(f"Could not start: {problem}")[:600])
         else:
@@ -198,11 +203,17 @@ def trail_tab(run):
                 if not later:
                     st.write("See the Answers tab.")
                 continue
+            if lap["ai"]["answer"]["tool"] == "report_back":
+                st.markdown(f"**{number}. A specialist reports back to the lead**")
+                st.text("\n".join(filter(None, (asked.get("answer"), asked.get("also_noticed"), asked.get("not_found")))))
+                continue
             st.markdown(f"**{number}. {USEFUL.get(asked.get('useful'), '')}: what it learned from the step before**")
             st.text(asked.get("learned", ""))
             st.markdown("**The theory it tests now**")
             st.text(asked.get("theory", ""))
             st.caption(f"Expects: {asked.get('expect', '')}")
+            if asked.get("question"):  # the lead of a team
+                st.code(f"{lap['ai']['answer']['tool']}: {asked['question']}", language=None, wrap_lines=True)
             if question:
                 st.code(f"{question['tool']} {json.dumps(question['arguments'])}", language=None, wrap_lines=True)
                 result = ", ".join(question["evidence"]) or question["message"]
@@ -518,10 +529,11 @@ def exam_page():
         budget_note()
         st.write(f"Expect about \\${0.01 * len(chosen):.2f} and {4 * len(chosen)} minutes. Nothing goes to Neon.")
         count = st.session_state.get("exams", 0)  # the box is empty again after every exam
+        team = st.radio("Who investigates?", ["One investigator", "Team of specialists"], horizontal=True, key="exam_team", help=TEAM_HELP) == "Team of specialists"
         agreed = st.checkbox(f"I agree to spend up to about \\${0.05 * len(chosen):.2f}", key=f"exam{count}-{group}")
         if st.button(f"Run {len(chosen)} tickets", type="primary", disabled=not (key and agreed), width="stretch"):
             try:
-                watch.start_exam(chosen, paid=True, approved=agreed, purpose=f"Exam, {group} tickets", key=key)
+                watch.start_exam(chosen, paid=True, approved=agreed, purpose=f"Exam, {group} tickets{', team' if team else ''}", key=key, team=team)
             except Exception as problem:
                 st.error(tracing.hide(f"Could not start: {problem}")[:600])
             else:

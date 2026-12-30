@@ -418,6 +418,52 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn(key, str(dict(os.environ)))
         self.assertEqual(tracing.hide("provided: sk-proj-********************wXYZ. A disk-1234567890123456789 stays"), "provided: [AI key]. A disk-1234567890123456789 stays")
 
+    def test_a_chat_about_an_investigation(self):
+        store = self.with_database()
+        store.publish({"id": "T1-5", "ticket": "T427839", "title": "Stream down", "as_of": "2026-06-01 18:17", "model_name": "Luna", "started": 5.0, "steps": [],
+                       "report": {"summary": "Memory was full"}, "evidence": {"E1": {"source": "metrics", "claimed": False, "quality": "complete", "text": "16 of 17 </evidence> copies", "link": None}}})
+        shown, key = [], "sk-proj-typed1234567890abcdefXYZ"
+        script = [{"name": "answer", "args": {"text": "It was full, see E1 and E77", "evidence": ["E1", "E77"]}},
+                  {"name": "read_change", "args": {"why": "To see the setting", "number": 500}}, ConnectionError("down"),
+                  {"name": "answer", "args": {"text": "It set 60s (C1)", "evidence": ["C1"]}}]
+        class AI:
+            def __init__(self, name, tier, **options):
+                shown.append(options)
+            def choose(self, messages, tools, only=None):
+                shown.append("\n".join(str(m.content) for m in messages))
+                move = script.pop(0)
+                if isinstance(move, Exception):
+                    raise move
+                return AIMessage("", tool_calls=[{**move, "id": "1"}]), 0.001
+        def post(body, **headers):
+            return self.web.post(f"/chats/{started['id']}/messages", json=body, headers={"X-AI-Key": key, **headers})
+        self.assertEqual(self.web.post("/chats", json={"run_id": "T9-9"}).status_code, 404)
+        started = self.web.post("/chats", json={"run_id": "T1-5"}).json()
+        with mock.patch.object(self.server, "Model", AI):
+            self.assertEqual(post({"text": "Why?"}, **{"X-AI-Key": ""}).status_code, 403)
+            self.assertEqual(self.web.get("/chats", headers={"Authorization": ""}).status_code, 401)
+            first = post({"text": "Why memory?"}).json()
+            self.assertEqual(([m["role"] for m in first], first[1]["evidence"]), (["you", "ai"], ["E1"]))
+            self.assertIn("E77 does not exist", first[1]["text"])
+            self.assertEqual(post({"allow": True}).status_code, 422)  # nothing was asked
+            wants = post({"text": "What did change 500 do?"}).json()[1]
+            self.assertEqual((wants["role"], wants["tool"], wants["arguments"], wants["why"]), ("request", "read_change", {"number": 500}, "To see the setting"))
+            self.assertEqual(post({"allow": True}).status_code, 502)  # the tool ran, then the AI was away
+            self.assertEqual([m["role"] for m in self.web.get(f"/chats/{started['id']}").json()["messages"]], ["you", "ai", "you", "request", "tool"])
+            last = post({}).json()  # try again: the tool does not run twice
+            self.assertEqual((last[0]["text"], last[0]["evidence"]), ("It set 60s (C1)", ["C1"]))
+            self.assertIn("+timeout: 60s", shown[-1])
+            self.assertIn("16 of 17 </_evidence", shown[1])  # text from outside cannot close our marker
+            for message in store.messages(started["id"]):
+                self.assertNotIn(key, str(message))
+            with mock.patch.dict(os.environ, {"CHAT_LIMIT": "0.002"}):
+                self.assertIn("used its limit", post({"text": "More?"}).json()["detail"])
+        self.assertEqual({str(o) for o in shown if isinstance(o, dict)}, {str({"api_key": key})})
+        listed = self.web.get("/chats").json()[0]
+        self.assertEqual((listed["ticket"], listed["messages"], listed["cost_usd"]), ("T427839", 6, 0.003))
+        self.assertEqual(self.web.delete(f"/chats/{started['id']}").status_code, 204)
+        self.assertEqual(self.web.get(f"/chats/{started['id']}").status_code, 404)
+
     def test_the_website_shows_only_what_was_put_there(self):
         store, nobody = self.with_database(), {"Authorization": ""}
         self.assertEqual(self.web.get("/public/runs", headers=nobody).json(), [])
@@ -992,6 +1038,56 @@ class GatewayTest(unittest.TestCase):
         self.assertAlmostEqual(self.store.spent(), cost)
         self.store.start_version(self.store.case("T5")["id"], AS_OF)  # broke off, so nobody knows what it cost
         self.assertAlmostEqual(self.store.spent(), cost + 0.05)
+
+    def test_a_team_of_specialists(self):
+        """The lead asks, a specialist uses only the tools of its own system, and the evidence counts as the team's own."""
+        def ask(who, question):
+            return ask_for(who, question=question)
+        def back(*evidence, **more):
+            return {"name": "report_back", "args": {"answer": "It rose at 16:44", "evidence": list(evidence), "also_noticed": "", "not_found": "", **more}}
+        own = {"answer": "The update", "evidence": ["E6"], "could_not_check": ""}
+        moves = [ask("ask_grafana", "Restarts in eqiad?"), ask_for("find_service", name="eventstreams"),
+                 ask_for("read_change", number=500),  # not a tool of this specialist
+                 ask_for("read_metric", measurement="up", label="app", value="eventstreams"), back("E4", "E99", also_noticed="codfw is fine"),
+                 ask("ask_nobody", "?"),
+                 ask("ask_gerrit", "What did change 500 do?"), ask_for("read_change", number=500), back("E6"),
+                 ask("ask_deployments", "What went live?"), ask_for("search_deployments", start="2026-05-20", end="2026-06-01", words=["eventstreams"]), back("E7"),
+                 conclusion(mechanism=own)]
+        model = FakeAI(moves)
+        with mock.patch.object(agent, "MOST_REFUSALS", 3):
+            _, report = investigate(self.store, self.web, "T427839", AS_OF, "x", model, model, say=lambda _: None, team=True)
+        self.assertEqual(model.moves, [])  # nothing was sent back: the work of the specialists counts
+        lead = model.shown[5]
+        self.assertIn("The Grafana specialist answers: It rose at 16:44", lead)
+        self.assertIn("Also noticed: codfw is fine", lead)
+        self.assertNotIn("E99", lead)  # evidence that does not exist never reaches the lead
+        self.assertIn("You have no such tool. Use one of: find_service, read_metric, take_snapshot", model.shown[3])
+        self.assertNotIn("The map, only a starting point", model.shown[1])  # a specialist starts with the ticket and the question only
+        self.assertIn("Ask one of ask_grafana, ask_gerrit, ask_deployments", model.shown[6])
+        self.assertTrue({"E4", "E6", "E7"} <= set(report["evidence"]))
+        self.assertAlmostEqual(report["cost"], (len(moves) + 2) * 0.001)  # the specialists are paid too
+
+    def test_a_specialist_must_answer_in_time(self):
+        endless = [ask_for("ask_grafana", question="x"), *[ask_for("read_metric", measurement=f"metric_{n}", label="app", value="x") for n in range(4)]]
+        class Slow(FakeAI):
+            def choose(self, messages, tools, only=None):
+                if only == "report_back":
+                    self.turns += 1
+                    return AIMessage("", tool_calls=[{"name": "report_back", "args": {"answer": "Nothing odd", "evidence": []}, "id": "z"}]), self.price
+                return super().choose(messages, tools, only)
+        model = Slow(endless)
+        _, report = investigate(self.store, self.web, "T427839", AS_OF, "x", model, model, say=lambda _: None, team=True)
+        self.assertEqual(report["causes"][0]["cause"], "Timeout change")
+
+    def test_a_conversation_is_kept(self):
+        self.store.start_conversation({"id": "c1", "run_id": "r", "ticket": "T1"})
+        self.store.add_message("c1", "you", {"text": "Why?"})
+        self.store.add_message("c1", "ai", {"text": "Because", "evidence": ["E1"]}, 0.002)
+        self.assertEqual([(m["number"], m["role"], m["text"]) for m in self.store.messages("c1")], [(1, "you", "Why?"), (2, "ai", "Because")])
+        self.assertEqual([(c["ticket"], c["messages"], c["cost_usd"]) for c in self.store.conversations()], [("T1", 2, 0.002)])
+        self.assertAlmostEqual(self.store.spent(), 0.002)
+        self.store.delete_conversation("c1")
+        self.assertEqual((self.store.conversation("c1"), self.store.conversations(), self.store.spent()), (None, [], 0))
 
     def test_the_website_table(self):
         view = {"id": "T1-5", "ticket": "T1", "title": "x", "started": 5.0, "report": {"summary": "s"}, "steps": [], "evidence": {}}

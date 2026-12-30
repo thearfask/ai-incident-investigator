@@ -4,6 +4,8 @@
 
 The map is made by our code, without AI. It only helps to choose a direction. The investigator is one AI
 in one conversation, with real tool calling: it asks, reads the answer, and decides what to look at next.
+With team=True it leads three specialists instead of using the tools itself. Each specialist (Grafana, Gerrit, deployments) is an AI
+in a short conversation of its own, with only the tools of its system. The rest of the flow is the same.
 Our code decides everything else: when it may stop, what it may spend, which evidence exists and what is
 allowed into the report. What the AI is told is in prompts.py.
 """
@@ -17,7 +19,8 @@ from pydantic import ValidationError
 
 from . import tracing
 from .gateway import Gateway
-from .prompts import (CHECKER, INVESTIGATOR, LAST_CALL, LOOK_FURTHER, QUESTIONS, THOUGHTS, WRITER, Conclusion, Report, Review)
+from .prompts import (CHECKER, INVESTIGATOR, LAST_CALL, LOOK_FURTHER, QUESTIONS, REPORT_BACK, SPECIALIST, SPECIALISTS, TEAM, THOUGHTS, WRITER, Conclusion,
+                      Report, Review, SpecialistAnswer)
 from .snapshot import find_candidates
 
 METRICS, CHANGES = ("find_service", "read_metric"), ("search_deployments", "search_changes", "read_change", "explain_deployment")
@@ -25,6 +28,7 @@ INVESTIGATORS_TOOLS = (*METRICS, *CHANGES, "take_snapshot")
 CONCLUDE = "conclude"
 OWN_ANSWERS = 4     # how many useful tool answers of its own the investigator needs, besides the map
 MOST_MAPS = 3       # how many names our code tries, until it finds one with measurements
+SPECIALIST_TURNS = 5  # AI calls that a specialist gets for one question. The last one must be the answer
 MOST_REFUSALS = 3   # how often our code may send it back
 
 
@@ -64,7 +68,8 @@ def plain_report(conclusion, problem):
 
 
 class Agent:
-    def __init__(self, store, gateway, model, checker, previous=None, max_cost=0.05, say=print, service=None):
+    def __init__(self, store, gateway, model, checker, previous=None, max_cost=0.05, say=print, service=None, team=False):
+        self.team = team
         self.store, self.gateway, self.model, self.checker = store, gateway, model, checker
         self.previous, self.max_cost, self.say, self.service = previous, max_cost, say, service
         graph = StateGraph(State)
@@ -77,7 +82,7 @@ class Agent:
         graph.add_edge("write", "check")
         graph.add_edge("check", END)
         self.graph = graph.compile(checkpointer=store.checkpoints())
-        self.config = {"configurable": {"thread_id": f"solo-version-{gateway.version['id']}"}, "recursion_limit": 200}
+        self.config = {"configurable": {"thread_id": f"{'team' if team else 'solo'}-version-{gateway.version['id']}"}, "recursion_limit": 200}
 
     def unfinished(self):
         """True if an earlier run of this version stopped part-way."""
@@ -86,7 +91,9 @@ class Agent:
     def run(self):
         # With saved progress, None means: carry on from the last finished step.
         config = {**self.config, "callbacks": tracing.callbacks()}
-        return self.graph.invoke(None if self.unfinished() else {}, config)["report"]
+        report = self.graph.invoke(None if self.unfinished() else {}, config)["report"]
+        self.store.checkpoints().delete_thread(self.config["configurable"]["thread_id"])  # only needed to carry on after a stop
+        return report
 
     # ------------------------------------------------ The steps. Each returns only what it changed, and LangGraph saves that.
 
@@ -123,7 +130,7 @@ class Agent:
             "The five questions to answer in the end:\n" + "\n".join(f"- {name}: {text}" for name, text in QUESTIONS.items()),
             f"You can use {self.gateway.max_steps - len(log)} tool calls."]))
         return {"evidence": ids, "starter": found, "log": log, "refusals": 0, "spent": 0.0,
-                "messages": [SystemMessage(INVESTIGATOR), HumanMessage(start)]}
+                "messages": [SystemMessage(INVESTIGATOR + (TEAM if self.team else "")), HumanMessage(start)]}
 
     def investigate(self, state):
         """One turn of thinking. The AI always answers with a tool call: one of the tools, or its conclusion."""
@@ -152,7 +159,7 @@ class Agent:
 
     def use_tool(self, state):
         """Runs the tool that the AI asked for, and puts the answer into the conversation."""
-        messages, log, evidence = list(state["messages"]), list(state["log"]), list(state["evidence"])
+        messages, log, evidence, spent = list(state["messages"]), list(state["log"]), list(state["evidence"]), state["spent"]
         reply = messages[-1]
         if not isinstance(reply, AIMessage):
             return {}  # a conclusion was sent back, so the AI goes first
@@ -169,6 +176,13 @@ class Agent:
             thoughts = {k: str(call["args"].get(k, "")) for k in THOUGHTS}
             arguments = {k: v for k, v in call["args"].items() if k not in THOUGHTS and v is not None}
             self.say(f"\n[{thoughts['useful']}] {thoughts['learned']}\n  Theory: {thoughts['theory']}\n  {call['name']} {json.dumps(arguments)}")
+            if self.team:
+                text, entries, cost = self._specialist(call["name"], str(arguments.get("question", "")), thoughts, {**state, "log": log})
+                log += entries
+                spent += cost
+                evidence = list(dict.fromkeys(evidence + [i for e in entries for i in e["evidence"]]))
+                messages.append(ToolMessage(f"{text}\nYour team can use {max(0, self.gateway.max_steps - len(log))} more tool calls.", tool_call_id=call["id"]))
+                continue
             answer = self._use(call["name"], arguments, INVESTIGATORS_TOOLS)
             entry = {**self._entry(call["name"], arguments, answer), **thoughts}
             log.append(entry)
@@ -177,7 +191,65 @@ class Agent:
             text = "\n".join(filter(None, [answer["message"], self._evidence(entry["evidence"]) if entry["evidence"] else "",
                                            f"You can use {self.gateway.max_steps - len(log)} more tool calls."]))
             messages.append(ToolMessage(text, tool_call_id=call["id"]))
-        return {"messages": messages, "log": log, "evidence": evidence}
+        return {"messages": messages, "log": log, "evidence": evidence, "spent": spent}
+
+    def _specialist(self, name, question, thoughts, state):
+        """One question for one specialist: a short conversation of its own. Returns (its answer as text, its tool calls, what it cost)."""
+        who = SPECIALISTS.get(name)
+        if not who or not question:
+            missed = self._entry(name or "none", {}, {"evidence": [], "status": "refused", "message": "No such specialist, or no question"})
+            return f"Ask one of {', '.join(SPECIALISTS)}, with a question.", [missed], 0.0
+        entries, cost, known = [], 0.0, state["starter"][:1]  # E1 is the ticket
+        context = self.gateway.context
+        talk = [SystemMessage(SPECIALIST.format(**who)), HumanMessage(
+            f"Ticket {context.ticket}. The time now is {context.as_of:%Y-%m-%d %H:%M} UTC.\n\nThe ticket:\n{self._evidence(known)}\n\n"
+            f"The lead asks: {question}\nThe theory behind it: {thoughts['theory']}")]
+        tools = [*self._with_thoughts(self.gateway.describe(who["tools"])),
+                 {"name": REPORT_BACK, "description": SpecialistAnswer.__doc__, "parameters": SpecialistAnswer.model_json_schema()}]
+        for turn in range(1, SPECIALIST_TURNS + 1):
+            now = {**state, "log": [*state["log"], *entries], "spent": state["spent"] + cost}
+            last = turn == SPECIALIST_TURNS or self._tools_left(now) <= 0 or not self._can_afford(now)
+            try:
+                reply, price = self.model.choose(talk, tools, only=REPORT_BACK if last else None)
+            except Exception as error:
+                self._must_stop(error)
+                return f"The {who['title']} could not be reached. It found: {self._found(entries)}", entries, cost
+            cost += price
+            talk.append(reply)
+            for call in reply.invalid_tool_calls:
+                talk.append(ToolMessage("Your arguments were not valid JSON. Try again.", tool_call_id=call["id"]))
+            if not reply.tool_calls:
+                talk.append(HumanMessage("Answer with a tool call: one of your tools, or report_back."))
+            for position, call in enumerate(reply.tool_calls):
+                if position:
+                    talk.append(ToolMessage("Not done. Use one tool at a time.", tool_call_id=call["id"]))
+                elif call["name"] == REPORT_BACK:
+                    try:
+                        found = SpecialistAnswer.model_validate(call["args"])
+                    except ValidationError as error:
+                        talk.append(ToolMessage(f"Fill in every field. {error.errors()[0]['msg']}", tool_call_id=call["id"]))
+                        continue
+                    self.say(f"  {who['title']}: {found.answer}")
+                    real = [i for i in found.evidence if any(i in e["evidence"] for e in entries)]
+                    return "\n".join(filter(None, [
+                        f"The {who['title']} answers: {found.answer}", f"Evidence: {', '.join(real)}" if real else "No evidence was found for this",
+                        f"Also noticed: {found.also_noticed}" if found.also_noticed else "",
+                        f"Could not find: {found.not_found}" if found.not_found else ""])), entries or [self._entry(name, {}, {
+                            "evidence": [], "status": "refused", "message": "Answered without looking"})], cost
+                else:
+                    its = {k: str(call["args"].get(k, "")) for k in THOUGHTS}
+                    arguments = {k: v for k, v in call["args"].items() if k not in THOUGHTS and v is not None}
+                    answer = self._use(call["name"], arguments, who["tools"])
+                    entries.append({**self._entry(call["name"], arguments, answer), **its})
+                    self.say(f"  {who['title']} uses {call['name']} {json.dumps(arguments)} -> {entries[-1]['outcome']}")
+                    talk.append(ToolMessage("\n".join(filter(None, [answer["message"], self._evidence(entries[-1]["evidence"]) if entries[-1]["evidence"] else ""])),
+                                            tool_call_id=call["id"]))
+        return f"The {who['title']} did not finish its answer. It found: {self._found(entries)}", entries or [self._entry(name, {}, {
+            "evidence": [], "status": "refused", "message": "Did not answer"})], cost
+
+    def _found(self, entries):
+        ids = [i for e in entries for i in e["evidence"]]
+        return "\n" + self._evidence(ids) if ids else "nothing"
 
     def write(self, state):
         self.say("Writing the report")
@@ -253,12 +325,21 @@ class Agent:
 
     def _tools(self):
         """The tools in the form that AI models understand, each with the fields that make it think first."""
-        tools = self.gateway.describe(INVESTIGATORS_TOOLS)
+        if self.team:
+            tools = [{"name": name, "description": who["asks"], "parameters": {"type": "object", "properties": {
+                "question": {"type": "string", "description": "One precise question: service, site, period, and what you want to know"}}, "required": ["question"]}}
+                for name, who in SPECIALISTS.items()]
+        else:
+            tools = self.gateway.describe(INVESTIGATORS_TOOLS)
+        return [*self._with_thoughts(tools), {"name": CONCLUDE, "description": Conclusion.__doc__, "parameters": Conclusion.model_json_schema()}]
+
+    @staticmethod
+    def _with_thoughts(tools):
         for tool in tools:
             form = tool["parameters"]
             form["properties"] = {**THOUGHTS, **form.get("properties", {})}
             form["required"] = [*THOUGHTS, *form.get("required", [])]
-        return [*tools, {"name": CONCLUDE, "description": Conclusion.__doc__, "parameters": Conclusion.model_json_schema()}]
+        return tools
 
     def _use(self, tool, arguments, allowed=None):
         # The AI can ask for a tool that does not exist. Those share one name in the trace.
@@ -337,7 +418,7 @@ def apply_review(draft, review, kinds, starter=()):
     return {**draft, "summary": review["summary"], "findings": findings, "causes": kept, "removed": removed, "timeline": timeline}
 
 
-def investigate(store, http, ticket, as_of, token, model, checker, max_steps=20, max_cost=0.05, say=print, comments=False, service=None):
+def investigate(store, http, ticket, as_of, token, model, checker, max_steps=20, max_cost=0.05, say=print, comments=False, service=None, team=False):
     """Investigates one ticket up to one moment. Returns (version, report).
 
     If the same run stopped part-way, it carries on. If there is an earlier report, this is a
@@ -347,7 +428,7 @@ def investigate(store, http, ticket, as_of, token, model, checker, max_steps=20,
 
     def agent_for(version):
         gateway = Gateway(store, http, ticket, version, token, max_steps, comments=comments)
-        return Agent(store, gateway, model, checker, store.report_before(case["id"], as_of), max_cost, say, service)
+        return Agent(store, gateway, model, checker, store.report_before(case["id"], as_of), max_cost, say, service, team)
 
     version, agent = store.running(case["id"]), None
     if version and version["as_of"] == as_of:

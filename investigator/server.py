@@ -1,9 +1,10 @@
 """The online version: one web server with a website, and two doors to the same tools.
 
-  /                  the website: investigations that you chose to show. Everyone can read it
+  /                  the website: investigations that you chose to show. Everyone can read it. The chat in it needs the token
   /mcp               for AI assistants, over the Model Context Protocol (MCP)
   /tools ...         for other programs and people, a normal web API. Try it at /docs
   /investigations    start an investigation, follow it, read the report
+  /chats             talk with an AI about a finished investigation. Every message is saved in the database
 
 The tools only read public systems. Everything except the website and the health check needs the SERVER_TOKEN.
 Paid AI is off unless ALLOW_PAID=true, and even then all runs together stay under MAX_TOTAL.
@@ -31,8 +32,8 @@ from mcp.server import Server
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field, ValidationError
 
-from . import tracing, watch
-from .model import CHEAPEST
+from . import chat, tracing, watch
+from .model import CHEAPEST, Model
 from .sources import BudgetExceeded, SourceError
 from .storage import open_store
 from .tools import TOOLS, Context, ToolError
@@ -128,7 +129,7 @@ def money_spent():
 def outline(run):
     sums = watch.totals(run.events)
     return {"ticket": run.ticket, "as_of": str(run.as_of)[:16], "status": run.status, "stage": run.stage, "paid": run.paid,
-            "tool_calls": sums["questions"], "cost_usd": round(sums["cost"], 4), "error": run.error, "report": run.report}
+            "tool_calls": sums["questions"], "cost_usd": round(sums["cost"], 4), "error": run.error, "report": run.report, "steps": watch.trail(run)[-40:]}
 
 
 def saved_reports(ticket=None):
@@ -154,7 +155,7 @@ def server_models():
     return [m.strip() for m in os.environ.get("AI_MODELS", os.environ.get("AI_MODEL", CHEAPEST)).split(",") if m.strip()]
 
 
-def begin(ticket, as_of=None, paid=False, approve_cost_usd=0.0, model=None, key=None):
+def begin(ticket, as_of=None, paid=False, approve_cost_usd=0.0, model=None, key=None, team=False):
     """Starts an investigation in the background. Money is only spent if the server allows it and the caller names an amount."""
     most = min(float(os.environ.get("MAX_COST", 0.05)), approve_cost_usd)
     if paid and not key and not paid_allowed():
@@ -167,7 +168,7 @@ def begin(ticket, as_of=None, paid=False, approve_cost_usd=0.0, model=None, key=
         raise PermissionError(f"All runs together may cost ${watch.total_limit():.2f}, and this one could go over")
     keep = paid and bool(os.environ.get("DATABASE_URL"))
     run = watch.start(ticket, moment(as_of, ticket), paid=paid, approved=paid, keep=keep, max_cost=most if paid else 0.05, purpose="Started online",
-                      model=model or server_models()[0], key=key)
+                      model=model or server_models()[0], key=key, team=team, max_steps=28 if team else 20)
     if paid:
         threading.Thread(target=show_when_done, args=(run,), daemon=True).start()
     return run
@@ -198,6 +199,45 @@ def on_website(view_id=None):
             _seen.clear()
         _seen[view_id] = (time.monotonic(), answer)
     return answer
+
+
+# ---------------------------------------------------------------- The chat
+
+_talking = set()  # conversations that wait for an answer now, so that a double click cannot pay twice
+
+
+def need_database():
+    if not os.environ.get("DATABASE_URL"):
+        raise HTTPException(503, "This server has no database, so it cannot keep conversations")
+
+
+def talk(conversation_id, text, allow, key):
+    """One turn of a conversation. Returns the new messages."""
+    if not key and not paid_allowed():
+        raise HTTPException(403, "The chat needs your OpenAI key, in the header X-AI-Key")
+    if conversation_id in _talking:
+        raise HTTPException(409, "The AI is still answering your last message")
+    _talking.add(conversation_id)
+    try:
+        with watch.database() as store:
+            about = store.conversation(conversation_id)
+            view = store.published(about["run_id"]) if about else None
+            if not view:
+                raise HTTPException(404, "This conversation, or its investigation, does not exist any more")
+            if money_spent() >= watch.total_limit():
+                raise HTTPException(403, f"Everything together may cost ${watch.total_limit():.2f}, and that is used up")
+            model = Model(server_models()[0], os.environ.get("AI_TIER", "flex"), **({"api_key": key} if key else {}))
+            return chat.say(store, model, view, conversation_id, text, allow, use_tool)
+    except chat.ChatError as problem:
+        raise HTTPException(422, str(problem)) from problem
+    except HTTPException:
+        raise
+    except Exception as error:
+        wrong_key = "authentication" in type(error).__name__.lower()
+        raise HTTPException(502, "OpenAI did not accept this key" if wrong_key else
+                            tracing.hide(f"The AI could not answer: {type(error).__name__}. Your question was not lost, so try again")) from None
+    finally:
+        _talking.discard(conversation_id)
 
 
 Line = Annotated[str, Field(max_length=2000)]
@@ -327,6 +367,16 @@ class OnlyWithToken:
 
 
 Ticket = Annotated[str, Field(pattern=TICKET, examples=["T427839"])]
+ChatID = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+
+
+class NewChat(BaseModel):
+    run_id: Annotated[str, Field(pattern=r"^[\w-]{1,60}$", description="ID of an investigation on the website, as in GET /public/runs")]
+
+
+class NewMessage(BaseModel):
+    text: str | None = Field(None, max_length=chat.LONGEST_QUESTION)
+    allow: bool = Field(False, description="True: allow the check that the AI asked for in its last message")
 
 
 class NewInvestigation(BaseModel):
@@ -334,6 +384,7 @@ class NewInvestigation(BaseModel):
     as_of: str | None = Field(None, description="Leave out: when the ticket was opened. Or 'now', or YYYY-MM-DD HH:MM in UTC")
     paid: bool = Field(False, description="False runs a free script that tests every step. True uses GPT, if this server allows it")
     model: str | None = Field(None, max_length=80, description="One of the models of this server. Leave out for the first one")
+    team: bool = Field(False, description="True: a lead with three specialists (Grafana, Gerrit, deployments). False: one investigator. Only for paid runs")
     approve_cost_usd: float = Field(0.0, ge=0, le=0.10, description="For a paid run: the most it may cost")
 
 
@@ -406,7 +457,7 @@ def create_app():
         """Starts one investigation. It takes a few minutes: ask GET /investigations/{ticket} how far it is.
         X-AI-Key is your own key of the AI company. It is only kept in memory while this run goes on, and never saved or logged."""
         try:
-            return outline(begin(asked.ticket, asked.as_of, asked.paid, asked.approve_cost_usd, asked.model, (x_ai_key or "").strip() or None))
+            return outline(begin(asked.ticket, asked.as_of, asked.paid, asked.approve_cost_usd, asked.model, (x_ai_key or "").strip() or None, asked.team))
         except PermissionError as problem:
             raise HTTPException(403, str(problem)) from problem
         except ToolError as problem:
@@ -437,6 +488,46 @@ def create_app():
             raise HTTPException(404, "This ticket is not being investigated now")
         run.stop()
         return {"status": "stopping"}
+
+    @app.get("/chats", dependencies=locked)
+    def chats():
+        """Every saved conversation, newest first."""
+        need_database()
+        with watch.database() as store:
+            return store.conversations()
+
+    @app.post("/chats", status_code=201, dependencies=locked)
+    def new_chat(asked: NewChat):
+        """Starts a conversation about one investigation of the website. Free."""
+        need_database()
+        with watch.database() as store:
+            view = store.published(asked.run_id)
+            if not view:
+                raise HTTPException(404, "There is no such investigation on the website")
+            return chat.begin(store, view)
+
+    @app.get("/chats/{chat_id}", dependencies=locked)
+    def one_chat(chat_id: ChatID):
+        """A conversation with all its messages. Free."""
+        need_database()
+        with watch.database() as store:
+            about = store.conversation(chat_id)
+            if not about:
+                raise HTTPException(404, "There is no such conversation")
+            return {**about, "messages": store.messages(chat_id), "limit_usd": chat.chat_limit()}
+
+    @app.delete("/chats/{chat_id}", status_code=204, dependencies=locked)
+    def delete_chat(chat_id: ChatID):
+        """Deletes a conversation for good."""
+        need_database()
+        with watch.database() as store:
+            store.delete_conversation(chat_id)
+
+    @app.post("/chats/{chat_id}/messages", dependencies=locked)
+    def new_message(chat_id: ChatID, said: NewMessage, x_ai_key: Annotated[str | None, Header(max_length=300)] = None):
+        """Says something, or allows a check. Costs a fraction of a cent. X-AI-Key is only kept in memory while the AI answers."""
+        need_database()
+        return talk(chat_id, said.text, said.allow, (x_ai_key or "").strip() or None)
 
     app.mount("/", mcp_app)  # last, because it takes everything that is left. It only knows /mcp
     return app

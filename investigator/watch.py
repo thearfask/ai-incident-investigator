@@ -18,6 +18,7 @@ from . import tracing
 from .agent import Stopped, investigate
 from .gateway import SECRET_FIELDS
 from .model import CHEAPEST, Model, Rehearsal
+from .prompts import SPECIALISTS
 from .snapshot import find_candidates, take_snapshot, TakeSnapshot
 from .sources import HttpClient, Phabricator
 from .storage import open_store
@@ -51,7 +52,7 @@ class Run:
     """One run, and the list of events that a screen reads."""
 
     # Older files do not have these
-    purpose, learned, models, tier, version = "", "", [], "", "unknown"
+    purpose, learned, models, tier, version, team = "", "", [], "", "unknown", False
 
     def __init__(self, ticket, as_of, paid, max_steps, max_cost, folder=RUNS, purpose=""):
         self.ticket, self.as_of, self.paid, self.max_steps, self.max_cost = ticket, as_of, paid, max_steps, max_cost
@@ -224,7 +225,7 @@ def exam_tickets():
     return json.loads(EXAM.read_text(encoding="utf-8")) if EXAM.exists() else []
 
 
-def start_exam(tickets, paid=False, approved=False, max_steps=20, max_cost=0.05, folder=RUNS, purpose="Exam", pause=1.0, key=None):
+def start_exam(tickets, paid=False, approved=False, max_steps=20, max_cost=0.05, folder=RUNS, purpose="Exam", pause=1.0, key=None, team=False):
     """Runs the tickets one by one in the background. One that fails does not end the exam. Stop ends all of it."""
     if paid and not approved:
         raise PermissionError("A person must approve the spending first")
@@ -238,7 +239,7 @@ def start_exam(tickets, paid=False, approved=False, max_steps=20, max_cost=0.05,
         while queue:
             ticket = queue[0]
             try:
-                run = start(ticket, opened_at(ticket), paid, approved, max_steps=max_steps, max_cost=max_cost, folder=folder, purpose=purpose, key=key)
+                run = start(ticket, opened_at(ticket), paid, approved, max_steps=max(max_steps, 28) if team else max_steps, max_cost=max_cost, folder=folder, purpose=purpose, key=key, team=team)
             except Exception as problem:  # such as a ticket that cannot be read
                 skipped[ticket] = tracing.hide(f"{type(problem).__name__}: {str(problem)[:300]}")
             else:
@@ -258,7 +259,7 @@ def start_exam(tickets, paid=False, approved=False, max_steps=20, max_cost=0.05,
 skipped = {}  # ticket: why it could not start
 
 
-def start(ticket, as_of, paid=False, approved=False, keep=False, max_steps=20, max_cost=0.05, folder=RUNS, purpose="", say=None, model=None, key=None):
+def start(ticket, as_of, paid=False, approved=False, keep=False, max_steps=20, max_cost=0.05, folder=RUNS, purpose="", say=None, model=None, key=None, team=False):
     """Starts a run in the background and returns it at once. keep=True saves it in DATABASE_URL.
     key: the key of the AI company for this run only. It stays in memory, is never written down, and is gone when the run ends."""
     global current
@@ -270,6 +271,7 @@ def start(ticket, as_of, paid=False, approved=False, keep=False, max_steps=20, m
         if current and current.status == "running":
             raise RuntimeError("Another run is still going")
         current = Run(ticket, as_of, paid, max_steps, max_cost, folder, purpose)
+        current.team = bool(team and paid)  # the free script plays one investigator
         current.chosen_model = model or os.environ.get("AI_MODEL", CHEAPEST)
     threading.Thread(target=_work, args=(current, keep, say or (lambda _: None), key), daemon=True).start()
     return current
@@ -297,7 +299,7 @@ def _work(run, keep, say, key=None):
         run.models, run.tier = [model.name, checker.name], tier
         _, run.report = investigate(
             WatchedStore(store, run), WatchedWeb(http, run), run.ticket, run.as_of, os.environ["PHABRICATOR_TOKEN"],
-            WatchedAI(model, run), WatchedAI(checker, run), run.max_steps, run.max_cost, say=tell)
+            WatchedAI(model, run), WatchedAI(checker, run), run.max_steps, run.max_cost, say=tell, team=run.team)
         run.status, run.stage = "finished", "done"
     except Stopped as reason:
         run.status, run.error = "stopped", str(reason)
@@ -409,23 +411,39 @@ def model_name(model):
     return MODEL_NAMES.get(model) or model.split(":")[-1].replace("-", " ").title()
 
 
+def trail(run):
+    """The steps of a run in plain fields, also while it is still going on: who did it, what they learned, and what they did next."""
+    steps = []
+    for lap in laps(run.events):
+        ai, question = lap["ai"], lap["question"]
+        if not ai or ai["purpose"] != "Turn" or not ai["answer"]:
+            continue
+        tools = {t["name"] for t in ai["form"].get("tools", ())} if isinstance(ai["form"], dict) else set()
+        who = "Lead" if tools & set(SPECIALISTS) else next((s["title"] for s in SPECIALISTS.values() if "report_back" in tools and set(s["tools"]) <= tools), "")
+        tool, given = ai["answer"]["tool"], ai["answer"]["arguments"]
+        if tool in SPECIALISTS:
+            steps.append({"agent": who, "learned": given.get("learned", ""), "theory": given.get("theory", ""), "tool": f"asks the {SPECIALISTS[tool]['title']}:",
+                          "arguments": given.get("question", ""), "evidence": []})
+        elif tool == "report_back":
+            steps.append({"agent": who, "learned": given.get("answer", ""), "theory": "", "tool": "reports back to the lead", "arguments": "",
+                          "evidence": given.get("evidence", [])})
+        elif question and "theory" in given:
+            steps.append({"agent": who, "learned": given["learned"], "theory": given["theory"], "tool": question["tool"],
+                          "arguments": json.dumps(question["arguments"]), "evidence": question["evidence"]})
+    return steps
+
+
 def for_website(run):
     """What the website shows of a finished run: the report, the steps and the evidence, but no prompts and no raw replies."""
     if not run.report or not run.paid:
         raise ValueError("Only a finished run of an AI can go on the website")
     evidence = {e["id"]: {**{k: e[k] for k in ("source", "claimed", "quality", "link")}, "text": e["text"][:8000]} for e in run.events if e["kind"] == "evidence"}
     ticket = next((e["text"] for e in evidence.values() if e["source"] == "ticket"), "")
-    steps = []
-    for lap in laps(run.events):
-        answer, question = (lap["ai"] or {}).get("answer") or {}, lap["question"]
-        if question and "theory" in answer.get("arguments", {}):
-            steps.append({"learned": answer["arguments"]["learned"], "theory": answer["arguments"]["theory"], "tool": question["tool"],
-                          "arguments": json.dumps(question["arguments"]), "evidence": question["evidence"]})
     model, sums = (run.models or [next(e["model"] for e in run.events if e["kind"] == "ai")])[0], totals(run.events)
     return hidden({"id": f"{run.ticket}-{int(run.started)}", "ticket": run.ticket, "title": ticket.split("\n")[0][:200] or run.ticket, "as_of": str(run.as_of)[:16],
-                   "model": model, "model_name": model_name(model), "started": run.started, "seconds": round(run.ended - run.started), "cost_usd": round(sums["cost"], 4),
+                   "model": model, "model_name": model_name(model) + (", team" if run.team else ""), "started": run.started, "seconds": round(run.ended - run.started), "cost_usd": round(sums["cost"], 4),
                    "tool_calls": sums["questions"], "report": {k: run.report.get(k, []) for k in ("summary", "findings", "causes", "timeline", "could_not_check", "next_steps")},
-                   "steps": steps, "evidence": evidence})
+                   "steps": trail(run), "evidence": evidence})
 
 
 def prompt_parts(rules, prompt, tools=()):
