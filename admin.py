@@ -373,6 +373,8 @@ def report_tab(run):
     if not report:
         st.write("No report yet." if run.status == "running" else "This run ended without a report.")
         return
+    if report.get("kind", "incident") != "incident":
+        st.info(f"The investigator says that this is no incident, but a {report['kind']}: {(report.get('conclusion') or {}).get('kind_reason', '')}")
     st.text(report["summary"])
     findings = report.get("findings", [])  # older reports have none
     if findings:

@@ -8,6 +8,8 @@ import json
 import re
 import time
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from urllib.parse import quote
 
 import httpx
 
@@ -146,6 +148,7 @@ class Phabricator:
 # ---------------------------------------------------------------- Code changes
 
 GERRIT = "https://gerrit.wikimedia.org/r"
+GITILES = "https://gerrit.wikimedia.org/g"  # the files themselves, at any moment
 
 
 def gerrit_time(text):
@@ -180,6 +183,16 @@ class Gerrit:
 
     def change(self, number):
         return self._get(str(number), [("o", "ALL_REVISIONS"), ("o", "ALL_COMMITS")])
+
+    def file_history(self, project, path):
+        """The latest 100 changes of one file, newest first: [(time, id of the version, title)]."""
+        reply = self.http.request("GET", f"{GITILES}/{project}/+log/HEAD/{quote(path)}", params={"format": "JSON", "n": "100"})
+        return [(parsedate_to_datetime(c["committer"]["time"]).astimezone(timezone.utc), c["commit"], c["message"].split("\n")[0])
+                for c in json.loads(reply.text.removeprefix(")]}'"))["log"]]
+
+    def file(self, project, path, version):
+        reply = self.http.request("GET", f"{GITILES}/{project}/+/{version}/{quote(path)}", params={"format": "TEXT"})
+        return base64.b64decode(reply.content).decode("utf-8", "replace")
 
     def patch(self, number, revision):
         reply = self.http.request("GET", f"{GERRIT}/changes/{number}/revisions/{revision}/patch")

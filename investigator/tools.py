@@ -13,7 +13,7 @@ from typing import Annotated, Any, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from .sources import GERRIT, KNOWN, PHABRICATOR, DeploymentLog, Gerrit, Metrics, Phabricator, SourceError, gerrit_time, ticket_at
+from .sources import GERRIT, GITILES, KNOWN, PHABRICATOR, DeploymentLog, Gerrit, Metrics, Phabricator, SourceError, gerrit_time, ticket_at
 
 MAX_ROWS = 30
 CODE_LIMIT = 7000  # characters of code shown for one change, or 12000 for one chosen file
@@ -108,8 +108,9 @@ class Period(Arguments):
     start: When = Field(description="YYYY-MM-DD, or YYYY-MM-DD HH:MM")
     end: When = Field(description="The same. A date without a time includes that whole day")
 
-    def limited(self, as_of):
-        """The asked period, cut off at the time limit."""
+    def limited(self, as_of, most=None):
+        """The asked period, cut off at the time limit. most: how many days are allowed. A longer period then loses its oldest part.
+        Without it, a period of more than 31 days is refused."""
         try:
             start, end = (datetime.fromisoformat(t).replace(tzinfo=timezone.utc) for t in (self.start, self.end))
         except ValueError as error:
@@ -119,19 +120,32 @@ class Period(Arguments):
             raise ToolError("start is after end")
         if start >= as_of:
             raise ToolError(f"That period is in the future. The time now is {as_of:%Y-%m-%d %H:%M} UTC")
+        end = min(end, as_of)
+        if most:
+            return max(start, end - timedelta(days=most)), end
         if end - start > timedelta(days=31):
             raise ToolError("Ask for 31 days or less")
-        return start, min(end, as_of)
+        return start, end
 
 
 class SearchDeployments(Period):
+    """At most 31 days."""
     words: list[Word] = Field(default=[], max_length=6, description="An entry matches if it has any of these. "
                               "Leave empty to see everything, best for a few hours only")
 
 
 class SearchChanges(Period):
+    """With words, the period can be up to three years. Without words, at most 31 days."""
     project: Project = Field(description="Full Gerrit project, such as operations/deployment-charts or mediawiki/core")
     words: list[Word] = Field(default=[], max_length=6, description="Words in the commit message or in a file name, any of them")
+
+
+class ReadFile(Arguments):
+    project: Project = Field(description="Full Gerrit project, such as pywikibot/core")
+    file: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.][A-Za-z0-9_./+@ -]{0,200}$")] = Field(
+        description="Path inside the project, such as scripts/newitem.py. In an error trace, leave out the folder on that person's computer")
+    word: Word | None = Field(None, description="Show the places with this text. Best for a line that you know from an error trace")
+    line: int | None = Field(None, ge=1, le=200_000, description="Show the code around this line")
 
 
 class ReadChange(Arguments):
@@ -151,11 +165,20 @@ def number(value):
     return f"{value:,.0f}" if abs(value) >= 100 else f"{value:,.2f}".rstrip("0").rstrip(".")
 
 
+LAST_STEPS = 4  # of an error trace
+
+
 def tidy_ticket(text):
-    """Drops the 'time host program[id]:' that starts every line of a pasted server log, and the
-    path through someone's code before an error. The error message itself stays."""
+    """Drops the 'time host program[id]:' that starts every line of a pasted server log, and the beginning of a long
+    error trace. The end of a trace says which line failed, so the last steps and the error message stay."""
+    def end_of_trace(found):
+        lines = [line for line in found[0].split("\n")[1:] if line.strip(" \t~^")]  # some versions of Python underline the code
+        starts = [i for i, line in enumerate(lines) if line.lstrip().startswith("File ")]
+        cut = starts[-LAST_STEPS] if len(starts) > LAST_STEPS else 0
+        note = f" [the first {len(starts) - LAST_STEPS} of {len(starts)} steps are left out]" if cut else ""
+        return "\n".join([found[0].split("\n")[0] + note, *lines[cut:]]) + "\n"
     text = re.sub(r"^\d{4}-\d{2}-\d{2}T\S+ \S+ \S+\[\d+\]: ?", "", text, flags=re.MULTILINE)
-    return re.sub(r"^Traceback .*\n(?:[ \t].*\n)+", "[code path removed]\n", text, flags=re.MULTILINE)
+    return re.sub(r"^Traceback .*\n(?:[ \t].*\n)+", end_of_trace, text, flags=re.MULTILINE)
 
 
 def names_any(text, words):
@@ -404,13 +427,61 @@ def search_deployments(context, asked: SearchDeployments):
 
 @tool("Which code or configuration changes went in?")
 def search_changes(context, asked: SearchChanges):
-    start, end = asked.limited(context.as_of)
+    most = 3 * 365 if asked.words else 31
+    start, end = asked.limited(context.as_of, most)
     rows, complete = Gerrit(context.http).merged(asked.project, start, end, asked.words)
+
+    def line(row):  # a word can also be in the message or in a file name. Without a hint, such a match looks like a mistake
+        unseen = asked.words and not any(w.lower() in row["subject"].lower() for w in asked.words)
+        return f"{row['_number']}: {row['subject']}{' (the word is in its message or a file name)' if unseen else ''}"
     # Only these fields: others, such as comment counts, show things that happened later.
-    matches = sorted((gerrit_time(r["submitted"]), f"{r['_number']}: {r['subject']}") for r in rows)
+    matches = sorted((gerrit_time(r["submitted"]), line(r)) for r in rows)
+    notes = ["Merged means accepted into the code. It may have gone live later: check the deployment log."] if rows else []
+    if start > datetime.fromisoformat(asked.start).replace(tzinfo=timezone.utc):
+        notes.append(f"Only the last {'three years' if asked.words else '31 days'} of the period you asked for were searched.")
     return listing(f"changes in {asked.project}", asked.words, start, end, matches, complete,
-                   f"{len(rows)}{'' if complete else '+'} merged", GERRIT,
-                   ["Merged means accepted into the code. It may have gone live later: check the deployment log."] if rows else [])
+                   f"{len(rows)}{'' if complete else '+'} merged", GERRIT, notes)
+
+
+@tool("What does the code of one file say at this moment, and what changed in it lately? For a software bug")
+def read_file(context, asked: ReadFile):
+    if ".." in asked.file or ".." in asked.project:
+        raise ToolError("Give the path from the top of the project, without '..'")
+    gerrit = Gerrit(context.http)
+    try:
+        history = gerrit.file_history(asked.project, asked.file)
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code in (401, 403, 404):
+            raise ToolError(f"Gerrit shows no project '{asked.project}'. It may have another name, or live somewhere else") from error
+        raise
+    if not history:
+        raise ToolError(f"{asked.project} has no file '{asked.file}'. Check the path, or find it with search_changes and a part of its name")
+    seen = [entry for entry in history if entry[0] <= context.as_of]
+    if not seen:
+        raise ToolError("This file changed too often since then, or did not exist yet, so its code at that time cannot be shown")
+    when, version, _ = seen[0]
+    code = gerrit.file(asked.project, asked.file, version).split("\n")
+    if asked.word:
+        places = [i for i, text in enumerate(code) if asked.word.lower() in text.lower()]
+        around = 10 if len(places) <= 3 else 3
+    else:
+        places, around = ([min(asked.line, len(code)) - 1], 30) if asked.line else ([0], 180)
+    wanted = sorted({n for i in places[:12] for n in range(max(0, i - around), min(len(code), i + around + 1))})
+    lines = [f"File {asked.file} in {asked.project}, {len(code)} lines, last changed {when:%Y-%m-%d %H:%M} UTC. This is the newest version at "
+             "this moment. Somebody can still use an older copy: then a line in their error trace has another number.", "Latest changes to this file:",
+             *(f"- {at:%Y-%m-%d} {shorten(title, 120)}" for at, _, title in seen[:8]), ""]
+    if asked.word:
+        lines.append(f"Places with '{asked.word}': {len(places)}{', the first 12 are shown' if len(places) > 12 else ''}")
+    previous = None
+    for n in wanted:
+        if previous is not None and n > previous + 1:
+            lines.append("...")
+        lines.append(f"{n + 1}: {code[n].rstrip()}")
+        previous = n
+    text = "\n".join(lines)
+    whole = len(text) <= 12000 and (bool(asked.word and len(places) <= 12) or len(wanted) == len(code))
+    return [Evidence(source="source code", happened_at=when, link=f"{GITILES}/{asked.project}/+/{version}/{asked.file}",
+                     quality="empty" if asked.word and not places else "complete" if whole else "partial", summary=shorten(text, 12000))]
 
 
 def split_patch(patch):

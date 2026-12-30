@@ -118,7 +118,7 @@ footer{padding:0 32px 40px;color:var(--soft);font-size:14px}
     <div class="field"><label for="st-ticket">Phabricator ticket</label><input type="text" id="st-ticket" placeholder="T427839" autocomplete="off"></div>
     <div class="field"><label for="st-model">Which AI?</label><select id="st-model"></select></div>
     <div id="st-own">
-      <div class="field"><label for="st-team">Who investigates?</label><select id="st-team"><option value="">One investigator with all tools</option><option value="team">Team: a lead with a Grafana, a Gerrit and a deployment specialist</option></select></div>
+      <div class="field"><label for="st-team">Who investigates?</label><select id="st-team"><option value="">Choose one</option><option value="solo">One investigator with all tools</option><option value="team">Team: a lead with a Grafana, a Gerrit and a deployment specialist</option></select></div>
       <p class="note small" id="st-cost"></p>
       <div class="field"><label style="font-weight:400"><input type="checkbox" id="st-agree"> I agree to spend up to $0.05</label></div>
       <div class="row"><button class="primary" id="st-go">Start</button><button class="plain" id="st-stop" hidden>Stop</button></div>
@@ -182,6 +182,8 @@ function drawList() {
   return shown;
 }
 
+const KINDS = {"software bug": "This looks like a software bug, not an outage. So it was investigated in the code, not on the servers.",
+  "request or other": "This looks like a request or a question, not an incident."};
 const ABOUT = {broken: "Broken", "since when": "Since when", changed: "Changed", healthy: "Healthy", other: "Also"};
 function draw(run) {
   const r = run.report, parts = [];
@@ -193,6 +195,7 @@ function draw(run) {
   parts.push(el("p", {}, el("button", {className: "plain", textContent: "Ask about this investigation", onclick: () => { goTo("chat"); chooseRun(run.id); }})));
   parts.push(el("dl", {className: "facts"}, fact("Investigated by", run.model_name), fact("As if it was", `${run.as_of} UTC`), fact("Tool calls", run.tool_calls),
     fact("Took", run.seconds ? `${Math.floor(run.seconds / 60)} min ${Math.round(run.seconds % 60)} s` : ""), fact("Cost", run.cost_usd === null ? "Claude plan" : `$${run.cost_usd.toFixed(4)}`)));
+  if (KINDS[r.kind]) parts.push(el("p", {className: "note", textContent: KINDS[r.kind]}));
   parts.push(el("p", {className: "summary"}, ...withRefs(r.summary, run)));
   if (r.findings?.length) section("What we know", el("dl", {className: "known"}, ...r.findings.flatMap(f => [el("dt", {textContent: ABOUT[f.about] || "Also"}),
     el("dd", {}, ...withRefs(f.fact, run), ...refs(f.evidence, f.fact, run))])));
@@ -331,12 +334,12 @@ async function send(message) {
 // ---------------------------------------------------------------- New investigation
 
 function drawStart() {
-  const model = info.models.find(m => m.id === $("st-model").value) || {}, team = $("st-team").value;
+  const model = info.models.find(m => m.id === $("st-model").value) || {}, who = $("st-team").value, team = who === "team";
   const ticket = $("st-ticket").value.trim().toUpperCase() || "T427839";
   $("st-own").hidden = model.how !== "server"; $("st-mcp").hidden = model.how !== "claude-code";
-  $("st-cost").textContent = team ? "Probably 2 to 4 cents of OpenAI credit, never more than about 5, and up to 10 minutes. New, so compare it with the single investigator first."
-    : "Costs about 1 cent of OpenAI credit, at most 5, and takes about 4 minutes.";
-  $("st-go").disabled = session.running || !($("st-agree").checked && !missing() && /^T\d{1,8}$/.test($("st-ticket").value.trim().toUpperCase()));
+  $("st-cost").textContent = !who ? "Choose who investigates first." : team ? "Team: about 1 to 3 cents of OpenAI credit, never more than about 5, and about 5 minutes."
+    : "One investigator: about 1 cent of OpenAI credit, at most 5, and about 4 minutes.";
+  $("st-go").disabled = session.running || !(who && $("st-agree").checked && !missing() && /^T\d{1,8}$/.test($("st-ticket").value.trim().toUpperCase()));
   $("st-prompt").textContent = `Use only the incidents tools. Don't use list_reports or get_report, and don't read files or other connections. Read ticket ${ticket} first with as_of "opened": the answer shows when it was opened. From then on act as if it is that moment, and pass that time as as_of in every call. Find out what was broken, where, since when, what changed before it, and the possible causes with how sure you are. Then save the result with save_report.`;
 }
 async function begin() {

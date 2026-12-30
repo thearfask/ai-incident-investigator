@@ -27,7 +27,7 @@ from investigator.snapshot import (also_live, clear_levels, find_candidates, ran
                                    told, words_for)
 from investigator.sources import DeploymentLog, Metrics, SourceError, check_no_future, log_entries, summarise, ticket_at
 from investigator.storage import AlreadyRunning, open_store
-from investigator.tools import (TOOLS, Arguments, Context, Evidence, Tool, changed_settings, describe_levels, metric_query, names_any,
+from investigator.tools import (TOOLS, Arguments, ToolError, Context, Evidence, Tool, changed_settings, describe_levels, metric_query, names_any,
                                 really_changed, share_out, split_patch, tidy_log, tidy_ticket)
 
 AS_OF = datetime(2026, 6, 1, 18, 17, tzinfo=timezone.utc)
@@ -80,6 +80,11 @@ class FakeWeb:
             return base64.b64encode(b"Subject: x\n\ndiff --git a/values.yaml b/values.yaml\n+timeout: 60s")
         if url.endswith("/500"):
             return (")]}'\n" + json.dumps(CHANGE)).encode()
+        if "/+log/HEAD/" in url:
+            when = [("Mon Jun 01 21:00:00 2026 +0200", "v3", "Later change"), ("Mon Jun 01 12:00:00 2026 +0200", "v2", "Handle the new captcha"), ("Fri May 01 10:00:00 2026 +0000", "v1", "First")]
+            return (")]}'\n" + json.dumps({"log": [] if "nope" in url else [{"commit": v, "committer": {"time": t, "email": "a@b.c"}, "message": m + "\n\nmore"} for t, v, m in when]})).encode()
+        if "/+/v" in url:
+            return base64.b64encode("\n".join([f"# {url.split('/+/')[1][:2]}", *[f"line {n}" for n in range(2, 400)], "req['captchaid'] = captcha['id']"]).encode())
         if "gerrit" in url:
             return (")]}'\n" + json.dumps([{"_number": 7, "subject": "set timeout", "submitted": "2026-05-26 10:00:00.0",
                                             "updated": "2026-06-02 00:00:00.0"}])).encode()
@@ -129,7 +134,7 @@ def ask_for(tool, **arguments):
 def conclusion(**changes):
     answer = {"answer": "Because", "evidence": ["E1"], "could_not_check": ""}
     theories = [{"theory": "One", "status": "ruled out", "evidence_for": [], "evidence_against": ["E1"]}]
-    return {"name": "conclude", "args": {**{q: answer for q in QUESTIONS}, "theories": theories, **changes}}
+    return {"name": "conclude", "args": {**{q: answer for q in QUESTIONS}, "kind": "incident", "kind_reason": "It answers 502", "theories": theories, **changes}}
 
 
 DONE = conclusion()
@@ -724,9 +729,61 @@ class SmallPartsTest(unittest.TestCase):
         self.assertIn("ended at 2,909", describe_levels({"levels": [{"average": 16103, "from": "x"}], "last": 2909}))
         self.assertIn("Steady", describe_levels({"levels": [{"average": 16103, "from": "x"}], "last": 15900}))
 
+    def test_code_is_shown_as_it_was_then(self):
+        def read(as_of=AS_OF, **asked):
+            return TOOLS["read_file"].run(Context(FakeWeb(), "T427839", as_of, "x"), TOOLS["read_file"].arguments(**{"project": "a/b", "file": "x.py", **asked}))[0]
+        found = read(word="CAPTCHA['id']")
+        self.assertIn("400: req['captchaid']", found.summary)
+        self.assertIn("2026-06-01 Handle the new captcha", found.summary)
+        self.assertNotIn("Later change", found.summary)  # 18:00 UTC
+        self.assertEqual(found.quality, "complete")
+        self.assertIn("1: # v2", read(line=5).summary)
+        self.assertEqual(read(word="nothing like this").quality, "empty")
+        for problem, asked in (("has no file", {"file": "nope.py"}), ("did not exist yet", {"as_of": AS_OF - timedelta(days=90)})):
+            with self.assertRaisesRegex(ToolError, problem):
+                read(**asked)
+        for bad in ("../x", "a/../../x", "/etc/x", "a?b", "a#b"):
+            with self.assertRaises((ToolError, ValueError)):
+                read(file=bad)
+
+    def test_a_search_with_words_can_go_back_for_years(self):
+        def search(start, words):
+            web = FakeWeb()
+            found = TOOLS["search_changes"].run(Context(web, "T427839", AS_OF, "x"), TOOLS["search_changes"].arguments(project="a/b", start=start, end="2026-06-01", words=words))[0]
+            return web.calls[-1][1]["q"], found.summary
+        query, text = search("2024-01-01", ["claude"])
+        self.assertIn('mergedafter:"2024-01-01', query)
+        self.assertIn("the word is in its message or a file name", text)
+        query, text = search("2000-01-01", ["timeout"])
+        self.assertIn('mergedafter:"2023-06', query)
+        self.assertIn("Only the last three years", text)
+        self.assertNotIn("its message or a file name", text)
+        self.assertIn("Only the last 31 days", search("2026-01-01", [])[1])
+
+    def test_a_run_that_carries_on_shows_all_its_evidence(self):
+        """The first part of the evidence was found by an attempt that stopped, so the page showed a report without it."""
+        store, run = open_store("memory://"), watch.Run("T427839", AS_OF, True, 20, 0.05)
+        case = store.case("T427839")
+        version = store.start_version(case["id"], AS_OF)
+        store.save_evidence(case["id"], version["id"], Evidence(source="ticket", kind="claimed", summary="The title\n\ntext"))
+        watched = watch.WatchedStore(store, run)
+        for _ in range(2):
+            watched.evidence(case["id"], [1])
+        self.assertEqual([(e["id"], e["text"][:9]) for e in run.events if e["kind"] == "evidence"], [("E1", "The title")])
+
     def test_pasted_server_logs_lose_their_prefix(self):
-        self.assertEqual(tidy_ticket("a\nTraceback (most recent call last):\n  File x\n    go()\nError: 502\nb"), "a\n[code path removed]\nError: 502\nb")
+        short = "a\nTraceback (most recent call last):\n  File x\n    go()\nError: 502\nb"
+        self.assertEqual(tidy_ticket(short), short)
         self.assertEqual(tidy_ticket("It broke:\n2026-06-01T16:52:55+00:00 host prog[12]:   File x\nend"), "It broke:\n  File x\nend")
+
+    def test_the_end_of_an_error_trace_stays(self):
+        """It names the file and the line that failed. Without it, the AI said that no trace was given."""
+        steps = "".join(f'  File "d:\\pwb\\step{n}.py", line {n}, in f\n    call{n}()\n    ~~~~~^^\n' for n in range(1, 11))
+        text = tidy_ticket(f"It broke\nTraceback (most recent call last):\n{steps}KeyError: 'id'\nplease fix")
+        for wanted in ("step10.py", "call10()", "step7.py", "KeyError: 'id'", "please fix", "the first 6 of 10 steps are left out"):
+            self.assertIn(wanted, text)
+        for gone in ("step6.py", "~~~"):
+            self.assertNotIn(gone, text)
 
     def test_a_time_without_seconds_covers_the_whole_minute(self):
         self.assertEqual(time_limit("2026-06-01 18:17").second, 59)
@@ -1038,6 +1095,28 @@ class GatewayTest(unittest.TestCase):
         self.assertAlmostEqual(self.store.spent(), cost)
         self.store.start_version(self.store.case("T5")["id"], AS_OF)  # broke off, so nobody knows what it cost
         self.assertAlmostEqual(self.store.spent(), cost + 0.05)
+
+    def test_a_software_bug_needs_code_and_no_servers(self):
+        bug = conclusion(kind="software bug", kind_reason="A script fails", health={"answer": "", "evidence": [], "could_not_check": "Does not apply"})
+        model = FakeAI([bug, ask_for("read_file", project="pywikibot/core", file="scripts/newitem.py", word="captcha['id']"), bug])
+        with mock.patch.object(agent, "MOST_REFUSALS", 3):
+            _, report = investigate(self.store, self.web, "T427839", AS_OF, "x", model, model, say=lambda _: None)
+        self.assertEqual((model.moves, report["kind"]), ([], "software bug"))
+        self.assertIn("have not looked at any code", model.shown[1])
+        self.assertIn("400: req['captchaid'] = captcha['id']", model.shown[2])
+
+    def test_a_request_ends_at_once(self):
+        model = FakeAI([conclusion(kind="request or other", kind_reason="A wish")])
+        _, report = investigate(self.store, self.web, "T427839", AS_OF, "x", model, model, say=lambda _: None)
+        self.assertEqual((model.moves, report["kind"]), ([], "request or other"))
+
+    def test_the_team_knows_what_was_already_asked(self):
+        model = FakeAI([ask_for("ask_grafana", question="Up?"), ask_for("read_metric", measurement="up", label="app", value="eventstreams"),
+                        {"name": "report_back", "args": {"answer": "Yes", "evidence": []}}, ask_for("ask_gerrit", question="Code?"),
+                        {"name": "report_back", "args": {"answer": "No", "evidence": []}}, DONE])
+        investigate(self.store, self.web, "T427839", AS_OF, "x", model, model, say=lambda _: None, team=True)
+        self.assertIn('read_metric {"measurement": "up"', model.shown[4])
+        self.assertIn("The map of the service that is probably meant", model.shown[1])
 
     def test_a_team_of_specialists(self):
         """The lead asks, a specialist uses only the tools of its own system, and the evidence counts as the team's own."""

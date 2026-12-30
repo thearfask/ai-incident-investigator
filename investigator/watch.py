@@ -109,16 +109,28 @@ class WatchedStore:
     """The notebook. Notes each piece of evidence and each finished question."""
 
     def __init__(self, store, run):
-        self.store, self.run = store, run
+        self.store, self.run, self.noted = store, run, set()
 
     def __getattr__(self, name):
         return getattr(self.store, name)
 
+    def evidence(self, case_id, numbers=None):
+        """Also notes what an earlier attempt or an earlier report found, because this run builds on it."""
+        rows = self.store.evidence(case_id, numbers)
+        for row in rows:
+            if row["number"] not in self.noted:
+                self._note(row)
+        return rows
+
     def save_evidence(self, case_id, version_id, item):
         row = self.store.save_evidence(case_id, version_id, item)
+        self._note(row)
+        return row
+
+    def _note(self, row):
+        self.noted.add(row["number"])
         self.run.note("evidence", id=f"E{row['number']}", source=row["source"], claimed=row["kind"] == "claimed",
                       quality=row["quality"], text=row["summary"], link=row["link"])
-        return row
 
     def save_step(self, version_id, tool, arguments, status, seconds, message=None, evidence=()):
         self.store.save_step(version_id, tool, arguments, status, seconds, message, evidence)
@@ -442,7 +454,7 @@ def for_website(run):
     model, sums = (run.models or [next(e["model"] for e in run.events if e["kind"] == "ai")])[0], totals(run.events)
     return hidden({"id": f"{run.ticket}-{int(run.started)}", "ticket": run.ticket, "title": ticket.split("\n")[0][:200] or run.ticket, "as_of": str(run.as_of)[:16],
                    "model": model, "model_name": model_name(model) + (", team" if run.team else ""), "started": run.started, "seconds": round(run.ended - run.started), "cost_usd": round(sums["cost"], 4),
-                   "tool_calls": sums["questions"], "report": {k: run.report.get(k, []) for k in ("summary", "findings", "causes", "timeline", "could_not_check", "next_steps")},
+                   "tool_calls": sums["questions"], "report": {k: run.report.get(k, []) for k in ("summary", "findings", "causes", "timeline", "could_not_check", "next_steps", "kind")},
                    "steps": trail(run), "evidence": evidence})
 
 

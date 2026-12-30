@@ -24,7 +24,7 @@ from .prompts import (CHECKER, INVESTIGATOR, LAST_CALL, LOOK_FURTHER, QUESTIONS,
 from .snapshot import find_candidates
 
 METRICS, CHANGES = ("find_service", "read_metric"), ("search_deployments", "search_changes", "read_change", "explain_deployment")
-INVESTIGATORS_TOOLS = (*METRICS, *CHANGES, "take_snapshot")
+INVESTIGATORS_TOOLS = (*METRICS, *CHANGES, "read_file", "take_snapshot")
 CONCLUDE = "conclude"
 OWN_ANSWERS = 4     # how many useful tool answers of its own the investigator needs, besides the map
 MOST_MAPS = 3       # how many names our code tries, until it finds one with measurements
@@ -52,7 +52,8 @@ NOT_REACHED = "The AI stopped answering, so this question was not finished"
 
 
 def unfinished_conclusion():
-    return {**{name: {"answer": NOT_REACHED, "evidence": [], "could_not_check": NOT_REACHED} for name in QUESTIONS}, "theories": []}
+    return {**{name: {"answer": NOT_REACHED, "evidence": [], "could_not_check": NOT_REACHED} for name in QUESTIONS},
+            "kind": "incident", "kind_reason": NOT_REACHED, "theories": []}
 
 
 def plain_report(conclusion, problem):
@@ -203,7 +204,7 @@ class Agent:
         context = self.gateway.context
         talk = [SystemMessage(SPECIALIST.format(**who)), HumanMessage(
             f"Ticket {context.ticket}. The time now is {context.as_of:%Y-%m-%d %H:%M} UTC.\n\nThe ticket:\n{self._evidence(known)}\n\n"
-            f"The lead asks: {question}\nThe theory behind it: {thoughts['theory']}")]
+            f"{self._known_to_the_team(state)}The lead asks: {question}\nThe theory behind it: {thoughts['theory']}")]
         tools = [*self._with_thoughts(self.gateway.describe(who["tools"])),
                  {"name": REPORT_BACK, "description": SpecialistAnswer.__doc__, "parameters": SpecialistAnswer.model_json_schema()}]
         for turn in range(1, SPECIALIST_TURNS + 1):
@@ -247,6 +248,13 @@ class Agent:
         return f"The {who['title']} did not finish its answer. It found: {self._found(entries)}", entries or [self._entry(name, {}, {
             "evidence": [], "status": "refused", "message": "Did not answer"})], cost
 
+    def _known_to_the_team(self, state):
+        """What the others already looked up, so that nobody asks the same again."""
+        asked = [f"- {e['tool']} {json.dumps(e['arguments'])}: {', '.join(e['evidence']) or e['outcome']}" for e in state["log"] if e["evidence"] and "theory" in e]
+        chart = self._evidence([i for i in state["starter"][1:]])
+        return "\n\n".join(filter(None, [f"The map of the service that is probably meant. It is already made, and it can be the wrong service:\n{chart}" if chart else "",
+                                         "Your team already asked, so do not ask it again:\n" + "\n".join(asked[-15:]) if asked else ""])) + ("\n\n" if chart or asked else "")
+
     def _found(self, entries):
         ids = [i for e in entries for i in e["evidence"]]
         return "\n" + self._evidence(ids) if ids else "nothing"
@@ -287,7 +295,7 @@ class Agent:
         report = apply_review(draft, review, kinds, state["starter"])
         spent = state["spent"] + cost
         report.update(evidence=state["evidence"], starter=state["starter"], questions=len(state["log"]), cost=round(spent, 6),
-                      conclusion=state["conclusion"], models=[self.model.name, self.checker.name])
+                      conclusion=state["conclusion"], kind=state["conclusion"].get("kind", "incident"), models=[self.model.name, self.checker.name])
         return {"report": report, "spent": spent}
 
     def _must_stop(self, error):
@@ -303,7 +311,12 @@ class Agent:
             conclusion = Conclusion.model_validate(arguments).model_dump()
         except ValidationError as error:
             return arguments, "\n".join(f"- {'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors()[:6])
+        if conclusion["kind"] == "request or other":
+            return conclusion, ""
         real, own = set(state["evidence"]), [e for e in state["log"] if "theory" in e and e["status"] in ("ok", "failed")]
+        if conclusion["kind"] == "software bug":  # servers and timing say little about a bug, but the code must be read
+            looked = any(e["tool"] in ("read_file", "read_change", "search_changes") for e in own)
+            return conclusion, "" if looked else "- You call it a software bug, but have not looked at any code or change yourself"
         missing = []  # a system that did not answer counts as looked at, because asking again will not help
         if len(own) < OWN_ANSWERS:
             missing.append(f"You have {len(own)} answers of your own, besides the map. Look at least {OWN_ANSWERS} times")

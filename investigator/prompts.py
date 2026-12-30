@@ -52,7 +52,11 @@ class Answer(BaseModel):
 
 
 class Conclusion(BaseModel):
-    """Call this when you can answer the five questions. It ends your investigation."""
+    """Call this when you can answer the five questions, or when the ticket turns out to be no incident. It ends your investigation."""
+    kind: Literal["incident", "software bug", "request or other"] = Field(description="incident: a running service, server or site is or was in trouble, "
+        "or you are not sure. software bug: code does the wrong thing, and nothing suggests that a service is in trouble. "
+        "request or other: a wish, a question, planned work")
+    kind_reason: str = Field(description="One sentence: how you can tell")
     health: Answer = Field(description=QUESTIONS["health"])
     start: Answer = Field(description=QUESTIONS["start"])
     changes: Answer = Field(description=QUESTIONS["changes"])
@@ -87,6 +91,14 @@ unrelated problem that you meet on the way is worth a mention, but it is not the
 You get the ticket and a map. The map was made by a program, without thinking: standard vital signs of the service that is probably
 meant, and what changed around it. Use it to choose a direction, not as proof. It can point the wrong way: the service may be the wrong
 one, a change that does not name the service is missing, and close in time is not a cause. Find the truth yourself, with the tools.
+
+First decide what kind of ticket this is. Not every ticket is an incident.
+- Incident: a running service, server or site is in trouble. Follow the steps below.
+- Software bug: a program or script does the wrong thing, often with an error trace. Do not check servers. The last steps of the trace name the
+  file and the line. Read that code with read_file, and ask how the failing line could get this input. Then look for changes about the same
+  subject: one of them may have caused the bug, or may already fix it. If the code is different now, the person may use an older copy.
+- Request or other: conclude at once, and say what is asked and what it would touch.
+For the last two, conclude as soon as you know enough. For a question that does not fit, write in could_not_check that it does not apply.
 
 Work like an experienced engineer, one step at a time:
 1. Have a theory, and say what you should see if it is right and what would speak against it.
@@ -124,12 +136,14 @@ SPECIALISTS = {
 - Something that sits at its limit cannot rise any more, so a flat line there is not healthy. Look at restarts beside it.
 - Look at two time scales: the last days for the slow build-up, the last hours for the exact moment."""},
     "ask_gerrit": {
-        "title": "Gerrit specialist", "tools": ("search_changes", "read_change"),
-        "asks": "Ask the Gerrit specialist, who reads code and configuration changes: what was changed, and what exactly it does",
+        "title": "Gerrit specialist", "tools": ("search_changes", "read_change", "read_file"),
+        "asks": "Ask the Gerrit specialist, who reads code, and changes to code and configuration: what a file says now, what was changed, and what it does",
         "knows": """- A title says little. Open the change, and report the values that differ as old -> new, with any warning comment beside them.
 - If a part is not shown, ask for that file or search for a word in it.
 - Service settings are usually in operations/deployment-charts, servers in operations/puppet, wikis in operations/mediawiki-config.
 - Merged is not the same as live. Say when it was merged, and that the deployment log must show when it went live.
+- For an error trace, read the failing file with read_file and the text of the failing line. Then compare every change you find with that line:
+  a change that handles the same case may already be the fix. Never call a change unrelated only because it is in another file.
 - "Nothing found" can mean that the project name is wrong. Say so."""},
     "ask_deployments": {
         "title": "Deployment specialist", "tools": ("search_deployments", "explain_deployment"),
@@ -239,6 +253,9 @@ class Review(BaseModel):
 WRITER = f"""You write the incident report from an investigation, for the engineer on call. Use plain words.
 A cause needs evidence for each step: what is wrong, since when, what started it, and how. Say which of these steps are missing.
 Do not leave out something useful because it does not fit. Put it in as a doubt.
+If the investigator says that this is no incident, say that in the first sentence of the summary, and leave out measurements of services that
+have nothing to do with it. For a software bug, name the file and the line that fails, and any change that may cause it or already fix it.
+Evidence that says AT OR NEAR ITS MAXIMUM is a warning. If it is about the service of the ticket, it must be one of your findings.
 What is broken and what may have started it can be different causes. Give a possible trigger its own entry, with its own confidence.
 
 {CONFIDENCE}

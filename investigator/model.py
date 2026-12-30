@@ -125,6 +125,7 @@ class Rehearsal:
         if name == "conclude":
             answer = {"answer": "Rehearsal", "evidence": [], "could_not_check": "Rehearsal: no AI looked at this"}
             arguments = {**{q: answer for q in ("health", "start", "changes", "mechanism", "alternatives")},
+                         "kind": "incident", "kind_reason": "Rehearsal",
                          "theories": [{"theory": "Rehearsal", "status": "ruled out", "evidence_for": [], "evidence_against": []}]}
         else:
             arguments = {"learned": "Rehearsal: this step comes from a script", "useful": "unclear", "theory": "Rehearsal", "expect": "Rehearsal",
