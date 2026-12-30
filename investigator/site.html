@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Incident investigator</title>
+<link rel="icon" href="data:,">
+<style>
+:root{--bg:#eef1f4;--panel:#fff;--ink:#16212c;--soft:#566573;--line:#d5dce3;--accent:#1f4fa3;--accent-ink:#fff;--tint:#e6edf9;--high:#8f2a1c;--medium:#855200;--low:#4a5a69;--ok:#1c6b45;
+ --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#11171d;--panel:#1a222b;--ink:#e6ebf0;--soft:#a0aebb;--line:#303c48;--accent:#8fb4f5;--accent-ink:#0f1a2b;--tint:#223250;--high:#f0a093;--medium:#ecbd6d;--low:#b3c0cc;--ok:#80cfa5}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+header{padding:28px 32px 20px;display:flex;gap:16px 32px;align-items:end;justify-content:space-between;flex-wrap:wrap}
+h1{font-size:26px;line-height:1.2;margin:0 0 4px;letter-spacing:-.01em}
+h2{font-size:23px;line-height:1.3;margin:4px 0 10px;text-wrap:balance}
+h3{font-size:17px;margin:34px 0 10px}
+p{margin:0 0 10px;max-width:72ch}
+.soft{color:var(--soft)} .small{font-size:14px} .mono{font-family:var(--mono);font-size:.88em}
+main{display:grid;grid-template-columns:320px minmax(0,1fr);gap:20px;padding:0 32px 48px;align-items:start}
+button,select,input{font:inherit;color:inherit}
+a{color:var(--accent)}
+button{cursor:pointer}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.primary{background:var(--accent);color:var(--accent-ink);border:0;border-radius:8px;padding:10px 18px;font-weight:600}
+.primary:disabled{opacity:.45;cursor:not-allowed}
+.plain{background:none;border:1px solid var(--line);border-radius:8px;padding:9px 14px}
+label{display:block;font-size:14px;font-weight:600;margin:0 0 4px}
+select,input[type=text],input[type=password]{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:9px 10px}
+#list{list-style:none;margin:14px 0 0;padding:0;display:grid;gap:8px}
+#list button{width:100%;text-align:left;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+#list button:hover{border-color:var(--accent)}
+#list button[aria-current=true]{border-color:var(--accent);background:var(--tint)}
+#list b{display:block;font-weight:600;line-height:1.35;margin:2px 0 4px}
+article{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:28px 34px 36px;min-width:0}
+.facts{display:flex;flex-wrap:wrap;gap:6px 26px;margin:0 0 20px;padding:0 0 18px;border-bottom:1px solid var(--line)}
+.facts div{min-width:0} .facts dt{font-size:13px;color:var(--soft)} .facts dd{margin:0;font-variant-numeric:tabular-nums}
+.summary{font-size:18px;line-height:1.6}
+dl.known{margin:0;display:grid;grid-template-columns:140px minmax(0,1fr);gap:0 18px}
+dl.known dt{color:var(--soft);font-size:14px;padding:10px 0;border-top:1px solid var(--line)} dl.known dd{margin:0;padding:9px 0;border-top:1px solid var(--line);max-width:72ch}
+.cause{border-top:1px solid var(--line);padding:14px 0 6px;display:grid;grid-template-columns:140px minmax(0,1fr);gap:0 18px}
+.cause strong{display:block;margin-bottom:4px;max-width:66ch}
+.sure{font-weight:600;font-size:14px;padding-top:2px} .high{color:var(--high)} .medium{color:var(--medium)} .low{color:var(--low)}
+.time{display:grid;grid-template-columns:170px minmax(0,1fr);gap:4px 18px;margin:0;padding:0;list-style:none}
+.time li{display:contents} .time .mono{color:var(--soft);padding-top:2px}
+ul.plainlist{margin:0;padding-left:20px;max-width:72ch} ul.plainlist li{margin:0 0 6px}
+.ref{font-family:var(--mono);font-size:.82em;background:var(--tint);color:var(--accent);border:0;border-radius:5px;padding:1px 6px;margin:0 1px}
+@media (prefers-color-scheme:light){.ref{color:#173e85}}
+details{border-top:1px solid var(--line);padding:10px 0} summary{cursor:pointer;font-weight:600}
+ol.steps{margin:14px 0 0;padding-left:26px} ol.steps li{margin:0 0 18px} ol.steps p{margin:0 0 4px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.55 var(--mono);background:var(--bg);border-radius:8px;padding:14px;margin:8px 0;max-height:60vh;overflow:auto}
+dialog{border:1px solid var(--line);border-radius:14px;background:var(--panel);color:var(--ink);padding:26px 28px;width:min(640px,calc(100vw - 32px));max-height:88vh;overflow:auto}
+dialog::backdrop{background:rgb(10 16 24/.55)}
+dialog h2{margin-top:0} .field{margin:0 0 16px} .row{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}
+.note{border-left:3px solid var(--accent);padding:2px 0 2px 14px;margin:0 0 16px} .bad{color:var(--high)}
+footer{padding:0 32px 40px;color:var(--soft);font-size:14px}
+@media (max-width:860px){header,footer{padding-left:18px;padding-right:18px}main{grid-template-columns:minmax(0,1fr);padding:0 18px 36px}article{padding:20px 18px 26px}
+ #list{max-height:270px;overflow:auto} dl.known,.cause,.time{grid-template-columns:minmax(0,1fr)} dl.known dt{padding-bottom:0} dl.known dd{border-top:0;padding-top:0} .time .mono{margin-top:8px}}
+</style>
+</head>
+<body>
+<header>
+  <div><h1>Incident investigator</h1><p class="soft" style="margin:0">An AI reads a real Wikimedia incident ticket, gathers evidence from public systems, and writes the first investigation.</p></div>
+  <button class="primary" id="new">New investigation</button>
+</header>
+<main>
+  <nav aria-label="Investigations">
+    <label for="model">Investigated by</label>
+    <select id="model"><option value="">All models</option></select>
+    <ul id="list"></ul>
+  </nav>
+  <article id="report" aria-live="polite"><p class="soft">Loading. The free server may need a minute to wake up.</p></article>
+</main>
+<footer>Written by AI from public data, so check the evidence before you act on it. Not an official Wikimedia project.</footer>
+
+<dialog id="evidence" aria-labelledby="ev-title"><h2 id="ev-title"></h2><p class="soft small" id="ev-kind"></p><pre id="ev-text"></pre><div class="row"><button class="plain" data-close>Close</button><a id="ev-link" class="plain" target="_blank" rel="noopener noreferrer">Open the source</a></div></dialog>
+
+<dialog id="start" aria-labelledby="st-title">
+  <h2 id="st-title">New investigation</h2>
+  <div class="field"><label for="st-ticket">Phabricator ticket</label><input type="text" id="st-ticket" placeholder="T427839" autocomplete="off"></div>
+  <div class="field"><label for="st-model">Which AI?</label><select id="st-model"></select></div>
+  <div id="st-own">
+    <p class="note small" id="st-cost"></p>
+    <div class="field"><label for="st-token">Server token</label><input type="password" id="st-token" autocomplete="off"></div>
+    <div class="field"><label style="font-weight:400"><input type="checkbox" id="st-agree"> I agree to spend up to $0.05</label></div>
+    <p id="st-state" role="status"></p>
+    <div class="row"><button class="primary" id="st-go">Start</button><button class="plain" data-close>Close</button></div>
+  </div>
+  <div id="st-mcp" hidden>
+    <p class="note small">Runs in Claude Code on your own computer, with your Claude plan. This website cannot start it, and never sees your account. Paste this into Claude Code:</p>
+    <pre id="st-prompt"></pre>
+    <div class="row"><button class="primary" id="st-copy">Copy</button><button class="plain" data-close>Close</button></div>
+  </div>
+</dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+let runs = [], info = {models: []}, open = null;
+
+// Everything is added as text, never as HTML, because tickets and logs can be written by anyone.
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.filter(c => c !== null && c !== undefined));
+  return node;
+}
+function withRefs(text, run) {  // turns E5 into a button that shows the evidence
+  return String(text).split(/\b(E\d+)\b/).map(part => run.evidence?.[part] ? ref(part, run) : part);
+}
+function ref(id, run) { return el("button", {className: "ref", textContent: id, title: "Show this evidence", onclick: () => showEvidence(id, run)}); }
+function refs(ids, text, run) {  // only the ones that the sentence does not mention already
+  return (ids || []).filter(id => run.evidence?.[id] && !new RegExp(`\\b${id}\\b`).test(text)).flatMap(id => [" ", ref(id, run)]);
+}
+function showEvidence(id, run) {
+  const e = run.evidence[id];
+  $("ev-title").textContent = `${id}: ${e.source}`;
+  $("ev-kind").textContent = (e.claimed ? "Said by a person" : "Measured or recorded by a system") + (e.quality === "complete" ? "" : `. This answer was ${e.quality}`);
+  $("ev-text").textContent = e.text;
+  const safe = /^https:\/\/([a-z0-9-]+\.)*(wikimedia|toolforge)\.org\//.test(e.link || "");
+  $("ev-link").hidden = !safe;
+  if (safe) $("ev-link").href = e.link;
+  $("evidence").showModal();
+}
+async function get(path, options) {
+  const reply = await fetch(path, options), body = await reply.json().catch(() => ({}));
+  if (!reply.ok) throw new Error(typeof body.detail === "string" ? body.detail : `The server answered ${reply.status}`);
+  return body;
+}
+
+function drawList() {
+  const model = $("model").value, shown = runs.filter(r => !model || r.model === model);
+  $("list").replaceChildren(...shown.map(r => el("li", {}, el("button", {onclick: () => { show(r.id); if (innerWidth <= 860) $("report").scrollIntoView(); }, ariaCurrent: String(r.id === open)},
+    el("span", {className: "mono soft", textContent: r.ticket}), el("b", {textContent: r.title}), el("span", {className: "small soft", textContent: `${r.model_name}, ${new Date(r.started * 1000).toLocaleString("en-GB", {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"})}`})))));
+  if (!shown.length) $("list").append(el("li", {className: "soft small", textContent: "Nothing here yet."}));
+  return shown;
+}
+
+const ABOUT = {broken: "Broken", "since when": "Since when", changed: "Changed", healthy: "Healthy", other: "Also"};
+function draw(run) {
+  const r = run.report, parts = [];
+  const fact = (name, value) => value || value === 0 ? el("div", {}, el("dt", {textContent: name}), el("dd", {textContent: value})) : null;
+  const section = (title, ...body) => body.length && parts.push(el("h3", {textContent: title}), ...body);
+  const list = lines => el("ul", {className: "plainlist"}, ...lines.map(t => el("li", {}, ...withRefs(t, run))));
+  parts.push(el("a", {className: "mono", href: `https://phabricator.wikimedia.org/${run.ticket}`, target: "_blank", rel: "noopener noreferrer", textContent: run.ticket}),
+    el("h2", {textContent: run.title}));
+  parts.push(el("dl", {className: "facts"}, fact("Investigated by", run.model_name), fact("As if it was", `${run.as_of} UTC`), fact("Tool calls", run.tool_calls),
+    fact("Took", run.seconds ? `${Math.floor(run.seconds / 60)} min ${Math.round(run.seconds % 60)} s` : ""), fact("Cost", run.cost_usd === null ? "Claude plan" : `$${run.cost_usd.toFixed(4)}`)));
+  parts.push(el("p", {className: "summary"}, ...withRefs(r.summary, run)));
+  if (r.findings?.length) section("What we know", el("dl", {className: "known"}, ...r.findings.flatMap(f => [el("dt", {textContent: ABOUT[f.about] || "Also"}),
+    el("dd", {}, ...withRefs(f.fact, run), ...refs(f.evidence, f.fact, run))])));
+  section("Possible causes", ...(r.causes?.length ? r.causes.map(c => el("div", {className: "cause"}, el("span", {className: `sure ${c.confidence}`, textContent: `${c.confidence[0].toUpperCase() + c.confidence.slice(1)} confidence`}),
+    el("div", {}, el("strong", {}, ...withRefs(c.cause, run)), el("p", {}, ...withRefs(c.explanation, run), ...refs(c.evidence, c.explanation, run)),
+      c.reviewer_note ? el("p", {className: "small soft"}, "Checker: ", ...withRefs(c.reviewer_note, run)) : null)))
+    : [el("p", {textContent: "The cause cannot be told from the data that is public. The facts above and the next steps are where to start."})]));
+  if (r.timeline?.length) section("Timeline", el("ol", {className: "time"}, ...r.timeline.map(m => el("li", {}, el("span", {className: "mono", textContent: m.when}), el("span", {}, ...withRefs(m.what, run), ...refs(m.evidence, m.what, run))))));
+  if (r.next_steps?.length) section("Next steps for the engineer", list(r.next_steps));
+  if (r.could_not_check?.length) section("What it could not check", list(r.could_not_check));
+  if (run.steps?.length) section("How it got there", el("details", {}, el("summary", {textContent: `${run.steps.length} steps, from one clue to the next`}),
+    el("ol", {className: "steps"}, ...run.steps.map(s => el("li", {}, el("p", {}, ...withRefs(s.learned, run)), el("p", {className: "soft"}, "Tested: ", ...withRefs(s.theory, run)),
+      el("p", {className: "mono"}, `${s.tool} ${s.arguments}`, ...refs(s.evidence, "", run)))))));
+  $("report").replaceChildren(...parts);
+}
+async function show(id) {
+  open = id; drawList();
+  try { const run = await get(`/public/runs/${encodeURIComponent(id)}`); if (open === id) { draw(run); history.replaceState(null, "", `#${id}`); } }
+  catch (problem) { $("report").replaceChildren(el("p", {textContent: `This investigation could not be loaded. ${problem.message}`})); }
+}
+async function load(preferred) {
+  try { [runs, info] = await Promise.all([get("/public/runs"), get("/public/info")]); }
+  catch (problem) { $("report").replaceChildren(el("p", {textContent: `The investigations could not be loaded. ${problem.message}. Reload the page in a minute.`})); return; }
+  const chosen = $("model").value, names = new Map(runs.map(r => [r.model, r.model_name]));
+  $("model").replaceChildren(el("option", {value: "", textContent: "All models"}), ...[...names].map(([value, textContent]) => el("option", {value, textContent})));
+  $("model").value = names.has(chosen) ? chosen : "";
+  $("st-model").replaceChildren(...info.models.map(m => el("option", {value: m.id, textContent: m.name})));
+  if (!info.paid_allowed) $("st-model").value = "claude-code";
+  const shown = drawList(), first = shown.find(r => r.id === preferred) || shown[0];
+  if (first) show(first.id);
+  else $("report").replaceChildren(el("h2", {textContent: "No investigations yet"}), el("p", {textContent: "They appear here after you put a run on the website from the admin app, or save one from Claude Code."}));
+}
+
+function drawStart() {
+  const model = info.models.find(m => m.id === $("st-model").value) || {};
+  const ticket = $("st-ticket").value.trim().toUpperCase() || "T427839";
+  $("st-own").hidden = model.how !== "server"; $("st-mcp").hidden = model.how !== "claude-code";
+  $("st-cost").textContent = info.paid_allowed ? "Costs about 1 cent of the owner's OpenAI credit and takes about 4 minutes." : "Paid AI is switched off on this server, so nothing can be spent by accident. The owner can set ALLOW_PAID to true on Render.";
+  $("st-go").disabled = !(info.paid_allowed && $("st-agree").checked && $("st-token").value && /^T\d{1,8}$/.test(ticket));
+  $("st-prompt").textContent = `Use only the incidents tools. Don't use list_reports or get_report, and don't read files or other connections. Read ticket ${ticket} first with as_of "opened": the answer shows when it was opened. From then on act as if it is that moment, and pass that time as as_of in every call. Find out what was broken, where, since when, what changed before it, and the possible causes with how sure you are. Then save the result with save_report.`;
+}
+async function begin() {
+  const ticket = $("st-ticket").value.trim().toUpperCase(), headers = {Authorization: `Bearer ${$("st-token").value.trim()}`, "Content-Type": "application/json"};
+  const say = (text, bad) => { $("st-state").textContent = text; $("st-state").className = bad ? "bad" : ""; };
+  $("st-go").disabled = true; say("Starting");
+  try {
+    await get("/investigations", {method: "POST", headers, body: JSON.stringify({ticket, paid: true, approve_cost_usd: 0.05, model: $("st-model").value})});
+    for (;;) {
+      await new Promise(done => setTimeout(done, 4000));
+      const now = await get(`/investigations/${ticket}`, {headers});
+      if (now.status !== "running") { say(now.status === "finished" ? "Finished. It is in the list now." : `It ${now.status}: ${now.error || "no reason given"}`, now.status !== "finished"); break; }
+      say(`Running: ${now.tool_calls} tool calls, $${now.cost_usd.toFixed(4)} so far`);
+    }
+    setTimeout(() => load(), 2500);
+  } catch (problem) { say(problem.message, true); }
+  $("st-agree").checked = false;
+}
+$("model").onchange = () => { const shown = drawList(); if (shown.length && !shown.some(r => r.id === open)) show(shown[0].id); };
+$("new").onclick = () => { drawStart(); $("start").showModal(); };
+for (const id of ["st-ticket", "st-model", "st-agree", "st-token"]) $(id).oninput = drawStart;
+$("st-go").onclick = begin;
+$("st-copy").onclick = async () => { try { await navigator.clipboard.writeText($("st-prompt").textContent); $("st-copy").textContent = "Copied"; setTimeout(() => $("st-copy").textContent = "Copy", 1800); } catch { getSelection().selectAllChildren($("st-prompt")); } };
+document.querySelectorAll("[data-close]").forEach(b => b.onclick = () => b.closest("dialog").close());
+load(location.hash.slice(1));
+</script>
+</body>
+</html>

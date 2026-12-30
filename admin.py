@@ -400,6 +400,33 @@ def notes_tab(run):
         st.success("Saved. It also shows in the list of all runs.")
 
 
+def website_choice():
+    """Nothing goes online by itself. Here you choose which runs everyone may see. Free, no AI."""
+    st.subheader("Website")
+    if not os.environ.get("DATABASE_URL"):
+        st.write("The website needs DATABASE_URL in .env.")
+        return
+    ready = {f"{r.ticket}, {datetime.fromtimestamp(r.started):%d %b %H:%M}, {watch.outline(r)['Model']}": r
+             for r in watch.all_runs(archived=True) if r.paid and r.report}
+    chosen = st.multiselect("Show these runs on the website", ready, help="The report, the steps and the evidence. No prompts, no keys.")
+    if st.button("Put on the website", disabled=not chosen):
+        try:
+            with watch.database() as store:
+                for name in chosen:
+                    store.publish(watch.for_website(ready[name]))
+            st.success(f"{len(chosen)} on the website now. It can take a minute before you see them.")
+        except Exception as problem:
+            st.error(tracing.hide(f"{type(problem).__name__}: {problem}")[:400])
+    if st.toggle("Show what is online now"):
+        with watch.database() as store:
+            online = {f"{v['ticket']}, {v['title'][:60]}, {v['model_name']}": v["id"] for v in store.published()}
+            gone = st.multiselect("Take these off the website", online)
+            if st.button("Take off", disabled=not gone):
+                for name in gone:
+                    store.unpublish(online[name])
+                st.rerun()
+
+
 def all_page():
     st.header("All runs")
     runs = watch.all_runs()
@@ -420,6 +447,7 @@ def all_page():
         "What I learned": st.column_config.TextColumn(width="medium"),
         "Code": st.column_config.TextColumn(help="Runs with the same letters used the same code, so they can be compared fairly.")})
     st.caption("To look inside a run, choose One run on the left and open it. That is free.")
+    website_choice()
 
 
 # ---------------------------------------------------------------- The exam

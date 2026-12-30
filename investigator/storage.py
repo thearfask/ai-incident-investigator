@@ -42,6 +42,7 @@ class MemoryStore:
 
     def __init__(self):
         self.cases, self.versions_, self.steps_, self.evidence_, self.replies = {}, [], [], [], {}
+        self.published_ = {}
         self.progress = InMemorySaver()
 
     def set_up(self):
@@ -80,6 +81,20 @@ class MemoryStore:
         names = {c["id"]: c["ticket"] for c in self.cases.values()}
         rows = [{**v, "ticket": names[v["case_id"]]} for v in reversed(self.versions_) if v["report"]]
         return [r for r in rows if ticket in (None, r["ticket"])][:50]
+
+    def publish(self, view):
+        """Puts one investigation on the website. The same one again replaces it."""
+        self.published_[view["id"]] = plain(view)
+
+    def published(self, view_id=None):
+        """One investigation with everything in it, or None. Without an ID: all of them, newest first, without the big parts."""
+        if view_id:
+            return self.published_.get(view_id)
+        small = [{k: v for k, v in view.items() if k not in ("report", "steps", "evidence")} for view in self.published_.values()]
+        return sorted(small, key=lambda view: -view["started"])[:200]
+
+    def unpublish(self, view_id):
+        self.published_.pop(view_id, None)
 
     def spent(self):
         """What all runs cost. A run without a report did not tell, so it counts as 5 cents, the usual limit."""
@@ -176,6 +191,12 @@ CREATE TABLE IF NOT EXISTS raw_replies (
     fetched_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at  TIMESTAMPTZ
 );
+-- What the website shows. Nothing gets here by itself: a person puts it there.
+CREATE TABLE IF NOT EXISTS published (
+    id       TEXT PRIMARY KEY,
+    started  DOUBLE PRECISION NOT NULL,
+    view     JSONB NOT NULL
+);
 """
 
 
@@ -241,6 +262,21 @@ class PostgresStore:
         return self.db.execute("""SELECT c.ticket, v.number, v.as_of, v.status, v.report FROM case_versions v JOIN cases c ON c.id = v.case_id
                                   WHERE v.report IS NOT NULL AND (%s::text IS NULL OR c.ticket = %s) ORDER BY v.started_at DESC, v.id DESC LIMIT 50""",
                                (ticket, ticket)).fetchall()
+
+    def publish(self, view):
+        view = plain(view)
+        self.db.execute("""INSERT INTO published (id, started, view) VALUES (%s, %s, %s)
+                           ON CONFLICT (id) DO UPDATE SET view = EXCLUDED.view""", (view["id"], view["started"], Jsonb(view)))
+
+    def published(self, view_id=None):
+        if view_id:
+            row = self._one("SELECT view FROM published WHERE id = %s", view_id)
+            return row["view"] if row else None
+        rows = self.db.execute("SELECT view - 'report' - 'steps' - 'evidence' AS view FROM published ORDER BY started DESC LIMIT 200").fetchall()
+        return [row["view"] for row in rows]
+
+    def unpublish(self, view_id):
+        self.db.execute("DELETE FROM published WHERE id = %s", (view_id,))
 
     def spent(self):
         return float(self._one("""SELECT COALESCE(SUM(COALESCE((report->>'cost')::float, 0.05)), 0) AS total FROM case_versions

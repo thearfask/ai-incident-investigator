@@ -27,6 +27,8 @@ One server with two doors to the same tools. Every request needs the `SERVER_TOK
 
     python -m investigator serve          # then open http://localhost:8000/docs
 
+- `/` is the website: a list of investigations with their evidence. Everyone can read it, but it only shows what you put there: runs that you
+  choose under "All runs" in the admin app, runs started on the website, and reports that Claude Code saved with `save_report`.
 - `/tools` and `/investigations` are a normal web API.
 - `/mcp` is for AI assistants (Model Context Protocol). With Claude Code:
 

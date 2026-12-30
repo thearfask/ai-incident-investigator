@@ -345,7 +345,7 @@ class ServerTest(unittest.TestCase):
 
     def test_an_assistant_can_use_every_tool_over_mcp(self):
         tools = {t["name"]: t for t in self.rpc("tools/list")["tools"]}
-        self.assertEqual(set(tools), {*TOOLS, "list_reports", "get_report"})
+        self.assertEqual(set(tools), {*TOOLS, "list_reports", "get_report", "save_report"})
         self.assertIn("as_of", tools["read_metric"]["inputSchema"]["properties"])
         good = self.rpc("tools/call", {"name": "read_ticket", "arguments": {"ticket": "T427839", "as_of": "2026-06-01 18:17"}})
         self.assertFalse(good["isError"])
@@ -384,7 +384,62 @@ class ServerTest(unittest.TestCase):
         self.assertIn("Timeout change", self.rpc("tools/call", {"name": "get_report", "arguments": {"ticket": "T427839"}})["content"][0]["text"])
 
     def test_mcp_never_offers_to_start_a_run(self):
-        self.assertFalse([t["name"] for t in self.rpc("tools/list")["tools"] if not t["annotations"]["readOnlyHint"]])
+        self.assertEqual([t["name"] for t in self.rpc("tools/list")["tools"] if not t["annotations"]["readOnlyHint"]], ["save_report"])
+
+    def with_database(self):
+        store = watch.open_store("memory://")
+        for patch in (mock.patch.object(watch, "open_store", lambda _: store), mock.patch.object(self.server, "open_store", lambda _: store),
+                      mock.patch.dict(os.environ, {"DATABASE_URL": "memory://"}), mock.patch.dict(self.server._seen, clear=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return store
+
+    def test_the_website_shows_only_what_was_put_there(self):
+        store, nobody = self.with_database(), {"Authorization": ""}
+        self.assertEqual(self.web.get("/public/runs", headers=nobody).json(), [])
+        with mock.patch.dict(os.environ, {"ALLOW_PAID": "true"}):
+            self.assertEqual(self.web.post("/investigations", json={"ticket": "T427839", "paid": True, "approve_cost_usd": 0.05, "model": "other"}).status_code, 403)
+            self.web.post("/investigations", json={"ticket": "T427839", "paid": True, "approve_cost_usd": 0.05})
+            self.finished()
+        run = watch.current
+        run.models = ["openai:gpt-6-luna"]
+        store.publish(watch.for_website(run))
+        self.server._seen.clear()
+        listed = self.web.get("/public/runs", headers=nobody).json()
+        self.assertEqual([(r["ticket"], r["model_name"], "evidence" in r) for r in listed], [("T427839", "GPT-6 Luna", False)])
+        whole = self.web.get(f"/public/runs/{listed[0]['id']}", headers=nobody).json()
+        self.assertEqual((whole["title"], whole["evidence"]["E1"]["source"], whole["report"]["causes"][0]["cause"]), ("502/503 for the stream", "ticket", "Timeout change"))
+        self.assertNotIn("prompt", json.dumps(whole))
+        for path in ("/public/runs/T1", "/public/runs/x/../../investigations", "/public/other"):
+            self.assertIn(self.web.get(path, headers=nobody).status_code, (401, 404))
+        with self.assertRaises(ValueError):
+            watch.for_website(mock.Mock(report={"summary": ""}, paid=False))  # a rehearsal is not an investigation
+
+    def test_an_outside_ai_can_save_its_report(self):
+        report = {"ticket": "T427839", "title": "Stream down", "as_of": "2026-06-01 18:17", "model": "Claude Opus 5.6", "tool_calls": 16,
+                  "summary": "Broken <script>alert(1)</script> me@example.com", "findings": [{"about": "broken", "fact": "12 copies down"}],
+                  "causes": [{"cause": "Memory", "confidence": "medium", "explanation": "It was full"}]}
+        def save(**changes):
+            return self.rpc("tools/call", {"name": "save_report", "arguments": {**report, **changes}})
+        self.assertIn("no database", save()["content"][0]["text"])
+        self.with_database()
+        self.assertIn("confidence", save(causes=[{"cause": "x", "confidence": "sure", "explanation": "y"}])["content"][0]["text"])
+        self.assertFalse(save()["isError"])
+        saved = self.web.get("/public/runs", headers={"Authorization": ""}).json()[0]
+        self.assertEqual((saved["model_name"], saved["cost_usd"]), ("Claude Opus 5.6 (over MCP)", None))
+        self.assertNotIn("me@example.com", self.web.get(f"/public/runs/{saved['id']}").text)
+        self.assertEqual(self.web.post("/mcp", headers={"Authorization": ""}, json={}).status_code, 401)
+
+    def test_the_page_only_runs_its_own_script(self):
+        page = self.web.get("/", headers={"Authorization": ""})
+        self.assertIn("script-src 'sha256-", page.headers["content-security-policy"])
+        self.assertNotIn("innerHTML", page.text)
+        self.assertNotIn(" onclick=\"", page.text)
+
+    def test_the_ticket_as_it_was_when_it_was_opened(self):
+        found = self.rpc("tools/call", {"name": "read_ticket", "arguments": {"ticket": "T427839", "as_of": "opened"}})["content"][0]["text"]
+        self.assertIn("2026-06-01 18:17 UTC", found)
+        self.assertNotIn("SOLVED", found)
 
 
 class SnapshotTest(unittest.TestCase):
@@ -913,6 +968,17 @@ class GatewayTest(unittest.TestCase):
         self.assertAlmostEqual(self.store.spent(), cost)
         self.store.start_version(self.store.case("T5")["id"], AS_OF)  # broke off, so nobody knows what it cost
         self.assertAlmostEqual(self.store.spent(), cost + 0.05)
+
+    def test_the_website_table(self):
+        view = {"id": "T1-5", "ticket": "T1", "title": "x", "started": 5.0, "report": {"summary": "s"}, "steps": [], "evidence": {}}
+        self.store.publish(view)
+        self.store.publish({**view, "title": "newer"})
+        self.store.publish({**view, "id": "T2-9", "started": 9.0})
+        self.assertEqual([(v["id"], v["title"], "report" in v) for v in self.store.published()], [("T2-9", "x", False), ("T1-5", "newer", False)])
+        self.assertEqual((self.store.published("T1-5")["report"], self.store.published("T3")), ({"summary": "s"}, None))
+        for name in ("T1-5", "T2-9"):
+            self.store.unpublish(name)
+        self.assertEqual(self.store.published(), [])
 
     def test_facts_come_first_and_must_have_evidence(self):
         _, report = self.run_agent(FakeAI([DONE]))

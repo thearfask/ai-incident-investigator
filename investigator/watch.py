@@ -10,6 +10,7 @@ import os
 import re
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -257,7 +258,7 @@ def start_exam(tickets, paid=False, approved=False, max_steps=20, max_cost=0.05,
 skipped = {}  # ticket: why it could not start
 
 
-def start(ticket, as_of, paid=False, approved=False, keep=False, max_steps=20, max_cost=0.05, folder=RUNS, purpose="", say=None):
+def start(ticket, as_of, paid=False, approved=False, keep=False, max_steps=20, max_cost=0.05, folder=RUNS, purpose="", say=None, model=None):
     """Starts a run in the background and returns it at once. keep=True saves it in DATABASE_URL."""
     global current
     if paid and not approved:
@@ -268,6 +269,7 @@ def start(ticket, as_of, paid=False, approved=False, keep=False, max_steps=20, m
         if current and current.status == "running":
             raise RuntimeError("Another run is still going")
         current = Run(ticket, as_of, paid, max_steps, max_cost, folder, purpose)
+        current.chosen_model = model or os.environ.get("AI_MODEL", CHEAPEST)
     threading.Thread(target=_work, args=(current, keep, say or (lambda _: None)), daemon=True).start()
     return current
 
@@ -284,7 +286,7 @@ def _work(run, keep, say):
         http = web_client()
         if run.paid:
             tier = os.environ.get("AI_TIER", "flex")
-            model = Model(os.environ.get("AI_MODEL", CHEAPEST), tier)
+            model = Model(run.chosen_model, tier)
             checker = Model(os.environ.get("AI_CHECKER", CHEAPEST), tier)
         else:
             tier, model = "", Rehearsal(run.as_of)
@@ -332,6 +334,17 @@ def snapshot(ticket, as_of, service=None, say=lambda text: None, folder=SNAPSHOT
     folder.mkdir(parents=True, exist_ok=True)
     (folder / f"{datetime.now():%Y-%m-%d_%H%M%S}_{ticket}_{service or 'unknown'}.json").write_text(json.dumps(result), encoding="utf-8")
     return result
+
+
+@contextmanager
+def database():
+    """The database of DATABASE_URL, closed again afterwards."""
+    store = open_store(os.environ["DATABASE_URL"])
+    try:
+        store.set_up()
+        yield store
+    finally:
+        store.close()
 
 
 # ---------------------------------------------------------------- Reading a run
@@ -384,6 +397,32 @@ def outline(run):
             "Tools used": ", ".join(f"{tool} {n}" for tool, n in used.items()), "Changes opened": ", ".join(opened),
             "Model": ", ".join(sorted({m.split(":")[-1] for m in models})), "Tier": run.tier, "Code": run.version,
             "Finished an earlier run": carried_on(run)}
+
+
+MODEL_NAMES = {"openai:gpt-6-luna": "GPT-6 Luna"}
+
+
+def model_name(model):
+    return MODEL_NAMES.get(model) or model.split(":")[-1].replace("-", " ").title()
+
+
+def for_website(run):
+    """What the website shows of a finished run: the report, the steps and the evidence, but no prompts and no raw replies."""
+    if not run.report or not run.paid:
+        raise ValueError("Only a finished run of an AI can go on the website")
+    evidence = {e["id"]: {**{k: e[k] for k in ("source", "claimed", "quality", "link")}, "text": e["text"][:8000]} for e in run.events if e["kind"] == "evidence"}
+    ticket = next((e["text"] for e in evidence.values() if e["source"] == "ticket"), "")
+    steps = []
+    for lap in laps(run.events):
+        answer, question = (lap["ai"] or {}).get("answer") or {}, lap["question"]
+        if question and "theory" in answer.get("arguments", {}):
+            steps.append({"learned": answer["arguments"]["learned"], "theory": answer["arguments"]["theory"], "tool": question["tool"],
+                          "arguments": json.dumps(question["arguments"]), "evidence": question["evidence"]})
+    model, sums = (run.models or [next(e["model"] for e in run.events if e["kind"] == "ai")])[0], totals(run.events)
+    return hidden({"id": f"{run.ticket}-{int(run.started)}", "ticket": run.ticket, "title": ticket.split("\n")[0][:200] or run.ticket, "as_of": str(run.as_of)[:16],
+                   "model": model, "model_name": model_name(model), "started": run.started, "seconds": round(run.ended - run.started), "cost_usd": round(sums["cost"], 4),
+                   "tool_calls": sums["questions"], "report": {k: run.report.get(k, []) for k in ("summary", "findings", "causes", "timeline", "could_not_check", "next_steps")},
+                   "steps": steps, "evidence": evidence})
 
 
 def prompt_parts(rules, prompt, tools=()):
