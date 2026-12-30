@@ -1,0 +1,12 @@
+[
+ {"ticket": "T442462", "group": "unseen", "problem": "Event stream down again"},
+ {"ticket": "T447569", "group": "unseen", "problem": "New query service fails"},
+ {"ticket": "T425758", "group": "unseen", "problem": "Query service falls behind"},
+ {"ticket": "T422455", "group": "unseen", "problem": "Settings time out"},
+ {"ticket": "T427535", "group": "unseen", "problem": "Database server unreachable"},
+ {"ticket": "T411085", "group": "unseen", "problem": "Database copy falls behind"},
+ {"ticket": "T427839", "group": "practice", "problem": "Event stream down"},
+ {"ticket": "T423027", "group": "practice", "problem": "Disk almost full"},
+ {"ticket": "T430764", "group": "practice", "problem": "Database server crashed"},
+ {"ticket": "T411452", "group": "practice", "problem": "Mail system cannot write files"}
+]

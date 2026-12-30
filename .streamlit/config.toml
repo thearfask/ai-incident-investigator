@@ -1,0 +1,6 @@
+[server]
+# Only this computer can open the app. Without this line, others on the same Wi-Fi could.
+address = "localhost"
+
+[browser]
+gatherUsageStats = false

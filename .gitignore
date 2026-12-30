@@ -1,0 +1,8 @@
+.env
+.venv*/
+__pycache__/
+.DS_Store
+data/
+answers/
+_to_delete/
+.claude/

@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Ride the agent loop</title>
+<meta name="claude:search" content="A small learning game about the code of an AI incident investigator. You ride a train around a loop of eight stops, one per piece of code, guess what the AI asks next, read each line of code in plain words, then try to break the system and learn its libraries. Bright yellow transit-map look. Also: code walkthrough, agent loop explainer, trace replay.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;600;800&family=Overpass+Mono:wght@400;600&display=swap">
+<style>
+:root{color-scheme:light dark;--sun:light-dark(#ffd02e,#3b2f06);--bg:light-dark(#fff,#17150f);--ink:light-dark(#17150f,#fff4cf);--soft:light-dark(#5a5545,#c9bf9d);--blue:light-dark(#1746c7,#8fb0ff);--red:light-dark(#d62f1f,#ff7a68);--pane:light-dark(#fff,#211e15);--mark:light-dark(#fff0b3,#4a3c0c);--line:light-dark(#d9d3bf,#4b4531);--on:light-dark(#fff,#17150f)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 Overpass,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(32px,4.6vw,48px);line-height:1.05;font-weight:800;text-wrap:balance}h2{font-size:clamp(28px,3.6vw,38px);line-height:1.1;font-weight:800}h3{font-size:22px;line-height:1.2;font-weight:800}
+.band{padding:clamp(24px,3.4vw,48px) max(5vw,16px)}.in{max-width:1240px;margin:auto}
+button{font:600 16px/1.25 Overpass,system-ui,sans-serif;color:var(--ink);background:var(--pane);border:2px solid var(--ink);border-radius:8px;padding:10px 16px;min-height:44px;cursor:pointer;text-align:left}
+button:hover{background:var(--mark)}button:focus-visible,[tabindex]:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+button.go{background:var(--blue);border-color:var(--blue);color:var(--on)}button:disabled{opacity:.4;cursor:default}
+code,.mono{font-family:"Overpass Mono",ui-monospace,monospace}
+.lede{max-width:62ch;margin-top:8px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style></head><body>
+<style>
+.ride{background:var(--sun)}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);gap:24px clamp(20px,3vw,44px);margin-top:20px;align-items:start}
+#map{width:100%;height:auto;display:block;max-width:600px;margin:auto}
+#map text{font:600 15px Overpass,sans-serif;fill:var(--ink)}#map .big{font-size:25px;font-weight:800}#map .out{fill:var(--soft)}
+#map .stop{cursor:pointer}#map .stop circle{fill:var(--bg);stroke:var(--ink);stroke-width:4}#map .stop.on circle{fill:var(--red)}#map .stop.on text{fill:var(--red);font-weight:800}
+.pane{background:var(--pane);border-radius:14px;padding:clamp(16px,2.2vw,26px)}
+.where{color:var(--soft);font-size:15px;margin-bottom:4px}
+.pane>p{margin-top:10px}.cargo{margin-top:14px;padding:12px 14px;background:var(--mark);border-radius:8px;overflow-wrap:anywhere}.cargo b{display:block;font-size:15px}
+.code{margin:16px 0 0;padding:0;list-style:none}.code li{padding:9px 0;border-top:1px solid var(--line)}.code code{display:block;font-size:14px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--blue);font-weight:600}.code span{display:block;font-size:16px;margin-top:2px}
+.pick{display:grid;gap:8px;margin-top:14px}.nav{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}
+.strip{display:grid;grid-template-columns:repeat(14,minmax(0,1fr));gap:3px;height:112px;align-items:end;margin-top:8px}
+.strip button{height:100%;padding:0;border:0;background:none;border-radius:4px;display:flex;flex-direction:column;justify-content:flex-end;font-size:13px;text-align:center}
+.strip i{display:block;background:var(--ink);opacity:.35;border-radius:4px 4px 0 0}.strip .seen i{opacity:1}.strip .now i{background:var(--red);opacity:1}
+.nums{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:18px}.nums b{display:block;font-size:clamp(20px,2.6vw,30px);line-height:1.1;font-weight:800;font-variant-numeric:tabular-nums}.nums span{font-size:14px;line-height:1.3;display:block}
+.sw{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;align-items:center}.sw [aria-pressed=true]{background:var(--ink);color:var(--bg)}
+@media(max-width:680px){.two{grid-template-columns:minmax(0,1fr)}.nums{grid-template-columns:repeat(2,minmax(0,1fr))}#map{max-width:400px}}
+</style>
+<section class="band ride"><div class="in">
+<h1>Ride the agent loop</h1>
+<p class="lede">You are the train. Each lap is one question your agent asked about ticket T427839, and each stop is one piece of your code. All real, from your own run. Nothing here calls an AI or costs anything.</p>
+<div class="two">
+<div>
+<svg id="map" viewBox="0 0 400 372" role="group" aria-label="Loop of eight code stops"></svg>
+<p style="font-size:15px" id="score"></p>
+</div>
+<div class="pane" id="pane" aria-live="polite"></div>
+</div>
+</div></section>
+
+<section class="band"><div class="in">
+<h2>Every bar is one paid call</h2>
+<p class="lede">Bars grow because GPT forgets everything between calls, so your code sends the evidence again each lap. Tap a bar to jump to that lap.</p>
+<div class="strip" id="strip"></div>
+<div class="nums" id="nums"></div>
+<div class="sw"><button id="m0">Terra, what you paid</button><button id="m1">Luna and Flex, set up now</button><span id="mnote" style="font-size:15px"></span></div>
+</div></section>
+
+<style>
+.break{background:var(--blue);color:var(--on)}.break .pane{color:var(--ink)}
+.tries{display:grid;gap:8px}.tries button{border-color:transparent}.tries .cur{background:var(--sun);color:var(--ink)}.tries button.ok::after{content:" ✓"}
+.files{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:14px}.files button{padding:10px;font-size:15px;text-align:center}.files .no{opacity:.4;text-decoration:line-through}.files .yes{background:var(--ink);color:var(--bg);opacity:1}
+</style>
+<section class="band break"><div class="in">
+<h2>Now try to break it</h2>
+<p class="lede">Pick something bad, then guess which file stops it. If you can answer these, you know who does what in your project.</p>
+<div class="two"><div class="tries" id="tries"></div><div class="pane" id="trap" aria-live="polite"></div></div>
+</div></section>
+
+<style>
+.libs{border-top:2px solid var(--ink);margin-top:20px}.libs article{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.5fr) minmax(0,1.5fr);gap:6px 28px;padding:16px 0;border-bottom:1px solid var(--line)}.libs p{font-size:16px}.libs .mono{font-size:14px;color:var(--blue);overflow-wrap:anywhere}
+.libs em{font-style:normal;font-weight:600;display:block;font-size:15px;color:var(--soft)}
+@media(max-width:760px){.libs article{grid-template-columns:minmax(0,1fr)}}
+</style>
+<section class="band"><div class="in">
+<h2>Seven libraries, and the job each one does</h2>
+<p class="lede">You don't need to know a whole library, only the small part your project uses.</p>
+<div class="libs" id="libs"></div>
+</div></section>
+<script>
+{
+const $=i=>document.getElementById(i),E=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+// in, out, fresh, stored, reused tokens come from the exported trace
+const R=[
+{i:2437,o:341,c:.0047505,clue:"The ticket (E1) says the live stream has given errors 502 and 503 since 16:52. That is all you know.",pick:"Find out what can be measured",no:["Read a code change","Write the report"],why:"The ticket shows an error, but not which part failed. First see what measurements exist.",t:"find_service",a:'{"name":"eventstreams"}',e:"E2",got:"A list of names: memory, CPU, restarts, HTTP errors and more can be measured for eventstreams."},
+{i:2977,o:409,c:.0035947,clue:"E2 lists what can be measured, including HTTP errors.",pick:"Look at the error count over 7 days",no:["Search the deployment log","Read a code change"],why:"The history of 5xx errors may show whether the service itself is failing.",t:"read_metric",a:'{"measurement":"envoy_http_downstream_rq_xx","label":"app","value":"eventstreams","days":7,"http_class":5}',e:"E3",got:"About 119,000 errors a day in the eqiad data centre, all week. So errors did not begin today."},
+{i:3278,o:428,c:.00406595,clue:"E3: errors were high all week, but daily numbers can't show what happened at 16:52.",pick:"Check whether copies of the service are down",no:["Search code changes","Check total traffic"],why:"Seeing how many copies are down helps separate a dead service from a routing problem.",t:"read_metric",a:'{"measurement":"kube_deployment_status_replicas_unavailable","label":"namespace","value":"eventstreams","days":3}',e:"E4",got:"In eqiad, copies that are down rose around 15:00 today, up to 15. The other data centre, codfw, had none down."},
+{i:3544,o:389,c:.00420345,clue:"E4: copies are down in eqiad, and it began before the ticket was written.",pick:"Check how often containers restart",no:["Read the ticket again","Check total traffic"],why:"Restarts may show whether the containers are crashing, and since when.",t:"read_metric",a:'{"measurement":"kube_pod_container_status_restarts_total","label":"namespace","value":"eventstreams","days":7}',e:"E5",got:"Eqiad restarts more than 1,000 times a day. It doubled around 30 May. Codfw: about 4 a day."},
+{i:3817,o:398,c:.0045897,clue:"E5: containers in eqiad restart over 1,000 times a day.",pick:"Check whether they ran out of memory",no:["Search code changes","Write the report"],why:"If they were stopped for using too much memory, that separates a memory problem from others.",t:"read_metric",a:'{"measurement":"kube_pod_container_status_last_terminated_reason","label":"namespace","value":"eventstreams","days":7,"reason":"OOMKilled"}',e:"E6",got:"Yes. About 16 containers in eqiad last stopped because they ran out of memory, all week long."},
+{i:4083,o:482,c:.0053422,clue:"E6: containers were stopped for running out of memory, but that was already true a week ago.",pick:"See how much memory they use",no:["Search the deployment log","Check the error count again"],why:"The memory trend in both data centres can test the memory idea.",t:"read_metric",a:'{"measurement":"container_memory_working_set_bytes","label":"namespace","value":"eventstreams","days":7}',e:"E7",got:"The highest container uses about 2,000 MB in both data centres."},
+{i:4347,o:563,c:.0060772,clue:"E7: memory use is high, around 2,000 MB. Metrics alone don't say what changed.",pick:"Search the deployment log",no:["Check the CPU","Write the report"],why:"The restarts rose before the ticket. A deployment may explain it.",t:"search_deployments",a:'{"start":"2026-05-25","end":"2026-06-01","words":["eventstreams"]}',e:"E8",got:"14 entries. The public service was last deployed on 27 May."},
+{i:5008,o:597,c:.00707345,clue:"E8: the last deployment was on 27 May. You still don't know how much memory is allowed.",pick:"Check the memory limit",no:["Read a code change","Look for a different service"],why:"Compare the limit with the memory used, to see if memory is a believable cause.",t:"read_metric",a:'{"measurement":"kube_pod_container_resource_limits","label":"namespace","value":"eventstreams","days":14}',e:"E9",got:"The limit is 2,147,483,648 bytes (2,048 MB) and it did not change. The highest container is right at the edge."},
+{i:5434,o:561,c:.00742595,clue:"E9: containers sit right at their memory limit. Is there more traffic than usual?",pick:"Check total traffic",no:["Check memory again","Write the report"],why:"More traffic could also explain an overload, so rule it in or out.",t:"read_metric",a:'{"measurement":"envoy_http_downstream_rq_total","label":"app","value":"eventstreams","days":7}',e:"E10",got:"Eqiad traffic rose from about 1.0 to 1.3 million requests a day around 28 May."},
+{i:5728,o:680,c:.00838845,clue:"E10: traffic rose a little. You know the deployment dates, but not what was changed.",pick:"Search the code changes",no:["Check restarts again","Look for a different service"],why:"An earlier settings change could explain why things got worse.",t:"search_changes",a:'{"start":"2026-05-18","end":"2026-06-01","project":"operations/deployment-charts","words":["eventstreams"]}',e:"E11",got:"7 changes found, with numbers and titles."},
+{i:6021,o:695,c:.0088297,clue:"E11: seven changes, but you only see their titles.",pick:"Open one change and read it",no:["Write the report","Check total traffic again"],why:"The upgrade of 27 May touched how traffic gets in. Read it instead of trusting the timing.",t:"read_change",a:'{"number":1289357}',e:"E12",got:"A big upgrade, 19 files. It is long, so the next question costs more. The list also held 1289978, the change engineers later blamed. GPT did not open it in this run."},
+{i:7410,o:541,c:.00979595,clue:"E12: the upgrade is large but doesn't clearly explain the restarts.",pick:"Open another change",no:["Search the deployment log again","Check the memory limit again"],why:"A cleanup was merged today, shortly before the copies went down.",t:"read_change",a:'{"number":1295405}',e:"E13",got:"It removes old settings, merged at 14:36. Another long text, so the cost jumps again."},
+{i:8942,o:678,c:.01239595,clue:"E13: the cleanup removes old settings. You have only looked back 7 days for restarts.",pick:"Look at restarts over 30 days",no:["Read the ticket again","Write the report"],why:"A longer history shows whether the trouble is older than these changes.",t:"read_metric",a:'{"measurement":"kube_pod_container_status_restarts_total","label":"namespace","value":"eventstreams","days":30}',e:"E14",got:"The best find: restarts jumped from about 467 to 1,409 a day around 8 May. The trouble is weeks old."},
+{i:9215,o:773,c:.0132122,clue:"E14: the crashing began around 8 May, not today.",pick:"Check copies down over 30 days",no:["Look for a different service","Check the CPU"],why:"See whether copies were also down for weeks, or only since today.",t:"read_metric",a:'{"measurement":"kube_deployment_status_replicas_unavailable","label":"namespace","value":"eventstreams","days":30}',e:null,got:""}
+];
+const T={
+find_service:[["located = metrics.locate(asked.name)","Find every label that contains the name."],["available = {label: metrics.available(...) ...}","For each label, find what is measured."],["return [Evidence(source=\"metrics\", ...)]","Answer in the one shape every tool uses."]],
+read_metric:[["if asked.measurement not in KNOWN: raise ToolError(...)","Only measurements we know are allowed."],["query, unit = metric_query(asked.measurement, chosen, asked.days)","GPT says what to read. Our code writes the actual query."],["result = Metrics(context.http, context.as_of).read(query, asked.days)","Read it, never past the time limit (as_of)."],["return [Evidence(source=\"metrics\", summary=..., data=result)]","Turn hundreds of numbers into a few sentences."]],
+search_deployments:[["start, end = asked.limited(context.as_of)","Cut the period off at the time limit."],["entries, complete = DeploymentLog(context.http).between(start, end)","Get every log entry in that period."],["matches = tidy_log(e for e in entries if any(w in e[1].lower() ...))","Keep the ones with our words, and tidy them."],["return listing(\"deployment log\", ...)","Return a short, dated list as evidence."]],
+search_changes:[["start, end = asked.limited(context.as_of)","Cut the period off at the time limit."],["rows, complete = Gerrit(context.http).merged(asked.project, start, end, asked.words)","Ask Gerrit, where Wikimedia reviews code, for merged changes."],["return listing(f\"changes in {asked.project}\", ...)","Return a short, dated list as evidence."]],
+read_change:[["change = gerrit.change(asked.number)","Get this one change."],["if gerrit_time(change[\"created\"]) > context.as_of: raise ToolError(...)","Refuse it if it did not exist yet at that moment."],["patch = gerrit.patch(asked.number, latest[\"_number\"])","Get the code that was changed."],["shorten(code, 3500)","Cut long code, because every character costs tokens."]]};
+const K=n=>n.toLocaleString('en-US');
+const S=[
+{n:"think",f:"agent.py",x:62,y:70,h:"Pack the question",d:"GPT remembers nothing, so your code packs a full briefing for it: the rules, the ticket, the evidence, and every question so far.",g:r=>["What the train carries",`${K(r.i)} tokens of rules, evidence and history`],k:[["def think(self, state):","One turn of thinking. state is the agent's notebook for this run."],["rules = THINKING.replace(\"{tools}\", json.dumps(self.gateway.describe()))","The fixed rules, plus the list of tools GPT may use."],["self._evidence(state, recent=3), self._log(state), ...","The ticket and the newest 3 facts in full, older ones shortened, plus past questions."],["move, cost = self.model.ask(rules, question, NextMove)","Send it. NextMove is the form GPT must fill in."]],l:"LangGraph starts this function, and saves the notebook after it."},
+{n:"ask",f:"model.py",x:200,y:70,h:"GPT answers",d:"The only stop that costs money. GPT must reply by filling in a form, so your code always gets the same fields.",g:r=>["What GPT decided",`${r.why}\n${r.t} ${r.a}`],k:[["reply = self.chat.with_structured_output(shape, include_raw=True).invoke(...)","Send the briefing and ask for an answer in the shape of the form."],["if reply[\"parsed\"] is None: raise ModelError(...)","If GPT didn't fill in the form properly, stop."],["return reply[\"parsed\"], self._cost(...)","Give back the answer and what it cost."]],l:"LangChain talks to OpenAI. Pydantic describes the form."},
+{n:"what_next",f:"agent.py",x:338,y:70,h:"Ask or write?",d:"GPT suggests, your code decides. If the money is running out, it goes to the report even when GPT wants more questions.",g:()=>["Decision","GPT said “ask”, and there is money left. Go and ask."],k:[["return \"ask\" if state[\"move\"][\"action\"] == \"ask\"","Did GPT want another question?"],["    and self._can_afford(state) else \"write\"","And can we pay for it? If not, write the report."],["return state[\"spent\"] < self.max_cost * 2 / 3","A third of the money is kept for writing and checking."]],l:"LangGraph calls this a conditional edge: a junction on the track."},
+{n:"call",f:"gateway.py",x:338,y:120,h:"The guard checks it",d:"GPT never touches Wikimedia directly. Every request passes this guard first.",g:r=>["Request at the gate",`${r.t} ${r.a}`],k:[["if len(steps) >= self.max_steps:","Too many questions? Stop."],["if name not in self.tools:","A tool that doesn't exist? Refuse."],["asked = self.tools[name].arguments.model_validate(arguments)","Wrong or missing input? Refuse, and say what is wrong."],["if step[\"tool\"] == name and self._same(...):","Asked before? Give the old answer back."],["found = self.tools[name].run(self.context, asked)","All good. Run the tool."]],l:"Pydantic does the input check."},
+{n:r=>r.t,f:"tools.py",x:338,y:268,h:"The tool does its job",d:"A tool is one ordinary Python function. It gets data, cleans it, and returns a short piece of evidence.",g:r=>["Tool in use",r.t],k:r=>T[r.t],l:"No big library here. This is where your data engineering lives."},
+{n:"request",f:"sources.py",x:200,y:268,h:"Fetch from Wikimedia",d:"The real internet request happens here. It is polite: it waits between requests and tries again when a site is busy.",g:r=>["Going to",{find_service:"Grafana, the metrics",read_metric:"Grafana, the metrics",search_deployments:"The deployment log",search_changes:"Gerrit, the code changes",read_change:"Gerrit, the code changes"}[r.t]],k:[["if self.requests_made >= self.max_requests: raise BudgetExceeded(...)","At most 150 web requests in one run."],["time.sleep(wait)","Leave a second between requests."],["response = self._client.request(method, url, params=params, data=data)","The actual web request."],["if response.status_code in RETRY_STATUS and attempt < self.retries:","Busy or broken? Wait, then try again."]],l:"httpx makes the web request."},
+{n:"save_evidence",f:"storage.py",x:62,y:268,h:"Save it as evidence",d:"The answer gets a number. GPT must use these numbers in its report, so every claim can be checked.",g:r=>[`Saved as ${r.e}`,r.got],k:[["row = next((e for e in known if e[\"fingerprint\"] == item.fingerprint), None)","Have we saved exactly this before?"],["\"number\": len(known) + 1","If not, give it the next number."],["self.evidence_.append(row)","Keep it. This is the simple in-memory version. The Neon one does the same with SQL."]],l:"psycopg talks to your Neon database."},
+{n:"may_continue",f:"agent.py",x:62,y:120,h:"Another lap?",d:"Your code checks its own limits again, then sends the train round with one more fact on board.",g:(r,n)=>["Next lap",`${n+2} pieces of evidence, so the next question is a little bigger.`],k:[["stuck = ... all(e[\"status\"] != \"ok\" for e in state[\"log\"][-3:])","Did the last three questions all fail?"],["return \"write\" if stuck or len(state[\"log\"]) >= self.gateway.max_steps","Stuck, or out of questions? Write the report."],["    or not self._can_afford(state) else \"think\"","Out of money? Write too. Otherwise think again."]],l:"LangGraph follows the answer back to the first stop."}];
+const B=[
+["GPT asks for a tool called delete_service","gateway.py","No such tool. Use one of: read_ticket, find_service, read_metric, search_deployments, search_changes, read_change","GPT gets this message and can choose again. No tool in the list can change anything, they only read."],
+["GPT wants the deployments of the day after the incident","tools.py","That period is in the future. The time now is 2026-06-01 18:17 UTC","This keeps practice cases honest. GPT can't look up the answer through a tool."],
+["GPT asks the same question twice","gateway.py","You already asked this in step 4. Same answer below.","No second trip to Wikimedia."],
+["Wikimedia answers “503, busy”","sources.py","Waits, then tries again, up to 3 times","If it still fails, the agent is told “could not check”. That is different from “nothing found”."],
+["GPT's report cites E99, which doesn't exist","agent.py","Removed. No real evidence was cited","apply_review compares every number with the saved evidence. Code does this, not the AI."],
+["Your laptop shuts down in the middle of a run","storage.py","Run the same command again: “Carrying on with version …”","LangGraph saves the notebook after every stop, in the database that storage.py opens."],
+["Another program starts a paid run without asking you","__main__.py","Stopped: only a person can approve spending, by typing yes in a terminal. Nothing was spent.","Added after the $0.10 surprise. The check runs before the first AI call."],
+["Someone's email is in the text sent to Langfuse","tracing.py","mail [email] please","Emails and your keys are replaced before anything leaves your laptop for Langfuse."]];
+const F=["agent.py","model.py","gateway.py","tools.py","sources.py","storage.py","tracing.py","__main__.py"];
+const L=[
+["LangGraph","agent.py, storage.py","Runs the loop. You give it functions and the lines between them, and it saves progress after each one.",'graph.add_edge("begin", "think")',"“It gives me a loop I can stop and resume.”"],
+["LangChain","model.py","One way to talk to any AI company. Changing the model is one line in .env.","init_chat_model(name, ...)","“I can switch models without touching the agent.”"],
+["Pydantic","agent.py, tools.py","Forms with rules. It checks that the data has the right fields and types.","days: float = Field(3, ge=0.1, le=90)","“AI output is checked like any untrusted input.”"],
+["httpx","sources.py","Makes web requests, like a browser without a screen.","self._client.request(method, url, ...)","“All web traffic goes through one polite client.”"],
+["psycopg","storage.py","Sends SQL from Python to Postgres, which is what Neon runs.","psycopg.connect(url, autocommit=True, ...)","“Only one file knows SQL.”"],
+["Langfuse","tracing.py","Records every step, token and cost, so you can see what happened later.","start_as_current_observation(name=name, as_type=\"tool\", ...)","“I can explain any answer, and what it cost.”"],
+["python-dotenv","__main__.py","Reads your keys from .env, so they never sit in the code.","load_dotenv()","“Secrets stay out of the repo.”"]];
+
+let st={r:0,s:0,g:{},b:0,w:{},m:0};
+const good=d=>d&&typeof d==='object'&&d.r>=0&&d.r<14&&d.s>=0&&d.s<8&&d.g&&d.w&&d.b>=0&&d.b<8;
+const last=()=>st.r===13;
+const D="M62 70H338V268H62Z";
+const name=s=>typeof s.n==='function'?s.n(R[st.r]):s.n;
+$('map').innerHTML=`<path d="M200 70V22M200 268V318M62 268V318" stroke="var(--ink)" stroke-width="3" stroke-dasharray="3 6" fill="none"/>
+<path d="${D}" fill="none" stroke="var(--blue)" stroke-width="13" stroke-linejoin="round" id="track"/>
+<text class="out" x="200" y="15" text-anchor="middle">GPT (paid)</text><text class="out" x="200" y="337" text-anchor="middle">Wikimedia</text><text class="out" x="62" y="337" text-anchor="middle">Neon</text>
+<text class="big" x="200" y="180" text-anchor="middle" id="lap"></text><text x="200" y="204" text-anchor="middle" id="mid"></text><text class="out" x="200" y="226" text-anchor="middle">Langfuse records all</text>
+<text class="out" x="200" y="363" text-anchor="middle">Tap any stop</text>`
++S.map((s,i)=>{const side=s.y===120,top=s.y===70;return `<g class="stop" data-i="${i}" tabindex="0" role="button" aria-label="${s.f}, ${s.h}"><rect x="${s.x-46}" y="${s.y-(side?14:40)}" width="92" height="${side?44:76}" fill="transparent"/><circle cx="${s.x}" cy="${s.y}" r="11"/><text x="${side?(s.x<200?s.x+17:s.x-17):top?(s.x===200?s.x+16:s.x):(s.x===200?s.x+10:s.x<200?s.x+12:s.x)}" y="${side?s.y+5:top?s.y-19:s.y+30}" text-anchor="${side?(s.x<200?'start':'end'):top?(s.x===200?'start':'middle'):(s.x===338?'middle':'start')}">${s.f}</text></g>`}).join('')
++`<g id="train"><rect x="-17" y="-12" width="34" height="24" rx="6" fill="var(--red)"/><rect x="-11" y="-6" width="9" height="8" rx="2" fill="var(--bg)"/><rect x="2" y="-6" width="9" height="8" rx="2" fill="var(--bg)"/></g>`;
+const track=$('track'),len=track.getTotalLength(),pos=[0,138,276,326,474,612,750,898];let at=0,raf;
+function put(p){const q=track.getPointAtLength(((p%len)+len)%len);$('train').setAttribute('transform',`translate(${q.x} ${q.y})`)}
+function move(to){cancelAnimationFrame(raf);const from=at;let d=((to-from)%len+len)%len;if(matchMedia('(prefers-reduced-motion:reduce)').matches||d>len*.6)d=0;if(!d){at=to;put(at);return}
+const t0=performance.now(),ms=Math.min(900,300+d*2);const f=t=>{const k=Math.min(1,(t-t0)/ms),e=k<.5?2*k*k:1-2*(1-k)*(1-k);at=from+d*e;put(at);if(k<1)raf=requestAnimationFrame(f);else at=to};raf=requestAnimationFrame(f)}
+const opts=n=>{const r=R[n],a=r.no.slice();a.splice((n*2+1)%3,0,r.pick);return a};
+const luna=r=>{const reused=st.r>=0&&r===R[0]?0:1809,stored=r.i-3-reused;return((3+stored*1.25)*.05+reused*.005+r.o*.25)/1e6};
+const cost=r=>st.m?luna(r):r.c;
+function draw(){
+ const r=R[st.r],s=S[st.s],end=last()&&st.s>3,g=s.g(r,st.r);
+ document.querySelectorAll('.stop').forEach((e,i)=>{e.classList.toggle('on',i===st.s);e.setAttribute('aria-pressed',i===st.s)});
+ $('lap').textContent=`Lap ${st.r+1} of 14`;$('mid').textContent=name(s)+'()';
+ const n=Object.keys(st.g).length,h=Object.entries(st.g).filter(([k,v])=>v===R[k].pick).length;
+ $('score').textContent=n?`You and GPT agreed on ${h} of ${n} so far. Disagreeing isn't wrong: GPT hadn't found the real cause when this trace ends.`:'';
+ let html=`<div class="where">Stop ${st.s+1} of 8: <span class="mono">${E(s.f)}</span></div><h3>${E(s.h)}</h3>`;
+ if(end)html+=`<p>The trace you exported ends here. GPT asked its 14th question, but the export has no answer and no report. Every other lap goes all the way round.</p>`;
+ else{html+=`<p>${E(s.d)}</p>`;
+ if(st.s===1&&st.g[st.r])html+=`<p><b>${st.g[st.r]===r.pick?'Same idea as GPT.':`You chose “${E(st.g[st.r])}”. GPT chose “${E(r.pick)}”.`}</b></p>`;
+ html+=`<div class="cargo"><b>${E(g[0])}</b>${E(g[1]).replace(/\n(.*)$/,'<br><code style="font-size:14px">$1</code>')}</div>`}
+ if(st.s===0&&!st.g[st.r])html+=`<p><b>What you know:</b> ${E(r.clue)}</p><p><b>What would you ask next?</b></p><div class="pick">${opts(st.r).map(o=>`<button data-o="${E(o)}">${E(o)}</button>`).join('')}</div>`;
+ if(!end){const k=typeof s.k==='function'?s.k(r):s.k;html+=`<ul class="code">${k.map(([c,w])=>`<li><code>${E(c)}</code><span>${E(w)}</span></li>`).join('')}</ul><p style="font-size:16px"><b>Library:</b> ${E(s.l)}</p>`}
+ const done=last()&&st.s>=3;
+ html+=`<div class="nav"><button id="back" ${st.r+st.s?'':'disabled'}>Back</button><button class="go" id="next">${done?'Start again':st.s===7?'Next lap':st.s===0&&!st.g[st.r]?'Skip the guess':'Next stop'}</button></div>`;
+ $('pane').innerHTML=html;
+ const max=Math.max(...R.map(cost));
+ $('strip').innerHTML=R.map((x,i)=>`<button data-r="${i}" class="${i===st.r?'now':i<st.r?'seen':''}" aria-label="Lap ${i+1}, $${cost(x).toFixed(5)}"><i style="height:${cost(x)/max*88}px"></i>${i+1}</button>`).join('');
+ const tot=R.slice(0,st.r+1).reduce((a,x)=>a+cost(x),0),dp=st.m?5:4;
+ $('nums').innerHTML=[[K(r.i),`tokens sent to GPT in lap ${st.r+1}`],[K(r.o),'tokens GPT wrote back'],['$'+cost(r).toFixed(dp),'cost of this call'],['$'+tot.toFixed(4),`total after ${st.r+1} call${st.r?'s':''}`]].map(([a,b])=>`<div><b>${a}</b><span>${b}</span></div>`).join('');
+ $('m0').setAttribute('aria-pressed',!st.m);$('m1').setAttribute('aria-pressed',!!st.m);$('mnote').textContent=st.m?'Estimate: same tokens at Luna Flex prices. Not a real run.':'';
+ trap();
+}
+function trap(){
+ $('tries').innerHTML=B.map((b,i)=>`<button data-b="${i}" class="${i===st.b?'cur':''} ${(st.w[i]||[]).includes(b[1])?'ok':''}">${E(b[0])}</button>`).join('');
+ const b=B[st.b],w=st.w[st.b]||[],won=w.includes(b[1]);
+ $('trap').innerHTML=`<h3>${E(b[0])}</h3><p>${won?`Stopped by <b class="mono">${b[1]}</b>.`:w.length?'Not that one. Try again.':'Which file handles this?'}</p><div class="files">${F.map(f=>`<button data-f="${f}" class="mono ${w.includes(f)?(f===b[1]?'yes':'no'):''}" ${won||w.includes(f)?'disabled':''}>${f}</button>`).join('')}</div>`+(won?`<div class="cargo"><b>What happens</b>${E(b[2])}</div><p>${E(b[3])}</p>${st.b<7?'<div class="nav"><button class="go" data-b="'+(st.b+1)+'">Next problem</button></div>':''}`:'');
+}
+const save=()=>{try{localStorage.setItem('ride',JSON.stringify(st))}catch{}};
+function go(r,s){st.r=r;st.s=s;save();draw();move(pos[s])}
+function next(){if(last()&&st.s>=3){st.g={};return go(0,0)}st.s===7?go(st.r+1,0):go(st.r,st.s+1)}
+$('pane').onclick=e=>{const o=e.target.closest('[data-o]');if(o){st.g[st.r]=o.dataset.o;next()}else if(e.target.id==='next')next();else if(e.target.id==='back')st.s?go(st.r,st.s-1):go(st.r-1,7);else return;
+ if(e.target.id!=='back'){const t=$('pane').getBoundingClientRect().top;if(t<0||t>innerHeight*.7)$('pane').scrollIntoView({block:'start'})}$('next').focus({preventScroll:true})};
+const tap=e=>{const g=e.target.closest('.stop');if(g)go(st.r,+g.dataset.i)};
+$('map').onclick=tap;$('map').onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();tap(e)}};
+$('strip').onclick=e=>{const b=e.target.closest('[data-r]');if(b)go(+b.dataset.r,0)};
+$('m0').onclick=()=>{st.m=0;save();draw()};$('m1').onclick=()=>{st.m=1;save();draw()};
+$('tries').parentNode.onclick=e=>{const b=e.target.closest('[data-b]'),f=e.target.closest('[data-f]');if(b)st.b=+b.dataset.b;else if(f)st.w[st.b]=[...(st.w[st.b]||[]),f.dataset.f];else return;save();trap()};
+$('libs').innerHTML=L.map(l=>`<article><div><h3>${l[0]}</h3><span class="mono">${l[1]}</span></div><p>${E(l[2])}</p><div><span class="mono">${E(l[3])}</span><p><em>Say it in an interview</em>${E(l[4])}</p></div></article>`).join('');
+const start=d=>{if(!good(d))try{d=JSON.parse(localStorage.getItem('ride'))}catch{}if(good(d))st={...st,...d};draw();at=pos[st.s];put(at)};
+const hot=window.claude?.hot;hot?.snapshot?.(()=>st);
+start(null);hot?.ready?.(d=>good(d)&&start(d));
+}
+</script></body></html>
