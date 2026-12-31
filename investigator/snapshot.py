@@ -72,7 +72,7 @@ FULL_FROM = {"Copies whose last stop was for lack of memory": 100 * NEARLY_ALL, 
 COMMON = {"wikimedia", "wikipedia", "mediawiki", "http", "https", "www", "org", "net", "wmnet", "error", "errors", "failed", "failure", "status",
           "code", "line", "file", "main", "process", "service", "server", "wrong", "response", "request", "since", "from", "with", "that",
           "this", "have", "been", "giving", "tool", "running", "exited", "exiting", "exception", "critical", "uncaught", "initial", "path",
-          "removed", "fetch", "client", "page", "when", "after", "does", "will", "user", "users", "backend", "production"}
+          "removed", "fetch", "client", "page", "when", "after", "does", "will", "user", "users", "backend", "production", "help"}
 
 
 def ticket_words(text):
@@ -119,9 +119,14 @@ def words_for(name):
 SURE = 0.7  # points. Below this, the word is a common one, or only a small part of the name, such as "script" in "mw-script"
 
 
-def clear_matches(candidates):
+SURE_FOR_A_BUG = 2.5  # a bug report is about code, and code is full of words such as "edit" and "check"
+BUG_FORM = re.compile(r"steps to (replicate|reproduce)", re.IGNORECASE)  # Phabricator's form for bugs asks for this
+
+
+def clear_matches(candidates, text=""):
     """The names that fit well enough to make a map of. A map of the wrong service costs money and points the wrong way."""
-    return [name for name, points, *_ in candidates if points >= SURE]
+    needed = SURE_FOR_A_BUG if BUG_FORM.search(text) else SURE
+    return [name for name, points, *_ in candidates if points >= needed]
 
 
 def find_candidates(context, text):

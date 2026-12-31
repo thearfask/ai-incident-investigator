@@ -217,7 +217,7 @@ def tidy_log(entries):
 def listing(source, words, start, end, matches, complete, checked, link, notes=()):
     """The shared layout for anything that is a list of dated lines."""
     wanted = f"matching {', '.join(words)}" if words else "(all)"
-    title = f"{source.capitalize()} {wanted}, {start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M} UTC, {checked}"
+    title = f"{source[:1].upper()}{source[1:]} {wanted}, {start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M} UTC, {checked}"
     warning = [*notes, *([] if complete else ["Warning: part of this period could not be read."])]
     if not matches:
         return [Evidence(source=source, quality="empty" if complete else "partial", link=link,
@@ -497,11 +497,28 @@ def search_alarms(context, asked: SearchAlarms):
                      quality="complete" if complete and len(shown) == len(groups) and len(summary) <= 13500 else "partial")]
 
 
+def no_project(gerrit, name):
+    """An empty answer about a project that does not exist looks like 'nothing changed'. So say that the name is wrong, and which names are close.
+    Returns None if the project does exist."""
+    part = name.rstrip("/").rsplit("/", 1)[-1]
+    try:
+        if gerrit.has_project(name):
+            return None
+        close = gerrit.projects(part) or gerrit.projects(re.split(r"[-_.]", part)[0])
+    except (httpx.HTTPError, ValueError):
+        return ToolError(f"Gerrit shows nothing for '{name}', and it could not be checked whether that project exists")
+    return ToolError(f"Gerrit has no project '{name}', so this says nothing about its changes or code. Write big and small letters exactly. "
+                     + (f"Names that are close: {', '.join(close[:12])}" if close else "No other project has a name like it"))
+
+
 @tool("Which code or configuration changes went in?")
 def search_changes(context, asked: SearchChanges):
     most = 3 * 365 if asked.words else 31
     start, end = asked.limited(context.as_of, most)
-    rows, complete = Gerrit(context.http).merged(asked.project, start, end, asked.words)
+    gerrit = Gerrit(context.http)
+    rows, complete = gerrit.merged(asked.project, start, end, asked.words)
+    if not rows and (problem := no_project(gerrit, asked.project)):
+        raise problem
 
     def line(row):  # a word can also be in the message or in a file name. Without a hint, such a match looks like a mistake
         unseen = asked.words and not any(w.lower() in row["subject"].lower() for w in asked.words)
@@ -515,6 +532,38 @@ def search_changes(context, asked: SearchChanges):
                    f"{len(rows)}{'' if complete else '+'} merged", GERRIT, notes)
 
 
+def wrong_path(gerrit, asked, as_of):
+    name = asked.file.rsplit("/", 1)[-1]
+    try:
+        found = gerrit.paths(asked.project, name, as_of)
+    except (httpx.HTTPError, ValueError):
+        found = []
+    return ToolError(f"{asked.project} has no file '{asked.file}'. " + (f"A file with this name is at: {', '.join(found[:5])}" if found else
+                     "Check the path, or find it with search_changes and a part of its name"))
+
+
+DEFINITION = re.compile(r"^\s*((public|private|protected|static|final|abstract|async|export|default)\s+)*(function|def|class|func|fn|sub)\b")
+
+
+def end_of_block(code, start, most=150):
+    """The last line of the function that begins on this line, or the line itself. An answer is often in the last lines of a function,
+    such as what it returns. It goes by the indentation, so it works for most languages."""
+    if not DEFINITION.match(code[start]):
+        return start
+    def depth(text):
+        text = text.expandtabs(4)
+        return len(text) - len(text.lstrip())
+    own, begun = depth(code[start]), False
+    for n in range(start + 1, min(len(code), start + most)):
+        if not code[n].strip():
+            continue
+        if depth(code[n]) > own:
+            begun = True
+        elif begun:
+            return n if code[n].strip()[0] in "})]" or code[n].strip() == "end" else n - 1
+    return min(len(code), start + most) - 1
+
+
 @tool("What does the code of one file say at this moment, and what changed in it lately? For a software bug")
 def read_file(context, asked: ReadFile):
     if ".." in asked.file or ".." in asked.project:
@@ -524,10 +573,10 @@ def read_file(context, asked: ReadFile):
         history = gerrit.file_history(asked.project, asked.file)
     except httpx.HTTPStatusError as error:
         if error.response.status_code in (401, 403, 404):
-            raise ToolError(f"Gerrit shows no project '{asked.project}'. It may have another name, or live somewhere else") from error
+            raise (no_project(gerrit, asked.project) or wrong_path(gerrit, asked, context.as_of)) from error
         raise
     if not history:
-        raise ToolError(f"{asked.project} has no file '{asked.file}'. Check the path, or find it with search_changes and a part of its name")
+        raise wrong_path(gerrit, asked, context.as_of)
     seen = [entry for entry in history if entry[0] <= context.as_of]
     if not seen:
         raise ToolError("This file changed too often since then, or did not exist yet, so its code at that time cannot be shown")
@@ -536,9 +585,11 @@ def read_file(context, asked: ReadFile):
     if asked.word:
         places = [i for i, text in enumerate(code) if asked.word.lower() in text.lower()]
         around = 10 if len(places) <= 3 else 3
+        spans = [(i - around, max(i + around, end_of_block(code, i) if len(places) <= 3 else 0)) for i in places[:12]]
     else:
-        places, around = ([min(asked.line, len(code)) - 1], 30) if asked.line else ([0], 180)
-    wanted = sorted({n for i in places[:12] for n in range(max(0, i - around), min(len(code), i + around + 1))})
+        i = min(asked.line or 1, len(code)) - 1
+        spans = [(i - 30, max(i + 100, end_of_block(code, i)))] if asked.line else [(0, 180)]
+    wanted = sorted({n for first, last in spans for n in range(max(0, first), min(len(code), last + 1))})
     lines = [f"File {asked.file} in {asked.project}, {len(code)} lines, last changed {when:%Y-%m-%d %H:%M} UTC. This is the newest version at "
              "this moment. Somebody can still use an older copy: then a line in their error trace has another number.", "Latest changes to this file:",
              *(f"- {at:%Y-%m-%d} {shorten(title, 120)}" for at, _, title in seen[:8]), ""]
@@ -550,8 +601,12 @@ def read_file(context, asked: ReadFile):
             lines.append("...")
         lines.append(f"{n + 1}: {code[n].rstrip()}")
         previous = n
+        if sum(map(len, lines)) + len(lines) > 11500:
+            break
+    if previous is not None and previous + 1 < len(code):
+        lines.append(f"[The file goes on. Line {previous + 2} and later are not shown here. To read on, ask for line {previous + 32}]")
     text = "\n".join(lines)
-    whole = len(text) <= 12000 and (bool(asked.word and len(places) <= 12) or len(wanted) == len(code))
+    whole = previous == (wanted[-1] if wanted else None) and (bool(asked.word and len(places) <= 12) or len(wanted) == len(code))
     return [Evidence(source="source code", happened_at=when, link=f"{GITILES}/{asked.project}/+/{version}/{asked.file}",
                      quality="empty" if asked.word and not places else "complete" if whole else "partial", summary=shorten(text, 12000))]
 

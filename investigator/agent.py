@@ -108,7 +108,7 @@ class Agent:
         if not names:
             try:
                 ranked = find_candidates(self.gateway.context, answer["evidence"][0]["summary"])
-                names = clear_matches(ranked)
+                names = clear_matches(ranked, answer["evidence"][0]["summary"])
                 weak = [name for name, *_ in ranked if name not in names]
             except Exception as error:  # without a map the investigation is harder, but possible
                 self.say(f"The service names could not be read: {type(error).__name__}")

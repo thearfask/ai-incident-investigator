@@ -181,6 +181,28 @@ class Gerrit:
             rows = search(by_message)  # this Gerrit does not accept a search by file name
         return rows, not (rows and rows[-1].get("_more_changes"))
 
+    def has_project(self, name):
+        try:
+            self.http.request("GET", f"{GERRIT}/projects/{quote(name, safe='')}")
+            return True
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code == 404:
+                return False
+            raise
+
+    def projects(self, part, most=40):
+        """Names of projects that contain this text, those still in use first. Big and small letters do not matter."""
+        reply = self.http.request("GET", f"{GERRIT}/projects/", params={"m": part, "n": str(most)})
+        found = json.loads(reply.text.removeprefix(")]}'"))
+        return sorted(found, key=lambda name: (found[name].get("state") != "ACTIVE", len(name)))
+
+    def paths(self, project, name, before):
+        """Where a file with this name lives in the project, going by the latest changes that touched it."""
+        query = f'project:{project} status:merged mergedbefore:"{before:%Y-%m-%d %H:%M:%S}" file:"^(.*/)?{re.escape(name)}"'
+        rows = self._get("", [("q", query), ("n", "10"), ("o", "CURRENT_REVISION"), ("o", "CURRENT_FILES")])
+        found = [path for row in rows for revision in row.get("revisions", {}).values() for path in revision.get("files", {})]
+        return list(dict.fromkeys(path for path in found if path.rsplit("/", 1)[-1].lower() == name.lower()))
+
     def change(self, number):
         return self._get(str(number), [("o", "ALL_REVISIONS"), ("o", "ALL_COMMITS")])
 

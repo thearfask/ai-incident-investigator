@@ -339,7 +339,7 @@ def snapshot(ticket, as_of, service=None, say=lambda text: None, folder=SNAPSHOT
     text = read_ticket(context, NoArguments())[0].summary
     say("Finding out which service it is about")
     candidates = find_candidates(context, text)
-    service = service or next(iter(clear_matches(candidates)), None)
+    service = service or next(iter(clear_matches(candidates, text)), None)
     found = []
     if service:
         say(f"Checking the vital signs of {service}, and what changed. This takes one to two minutes")

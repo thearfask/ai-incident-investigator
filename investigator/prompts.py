@@ -77,6 +77,7 @@ RULES = """Rules:
 CONFIDENCE = """Confidence, and a possible cause that is not proven is still worth telling:
 - high: the evidence shows every step, from what started it to the symptoms
 - medium: the evidence shows what is wrong and it explains the symptoms, but a step in between is not shown
+  For a software bug: the code itself shows the wrong step, but nobody ran it. A person who reproduced it is a claim, but a strong one
 - low: it fits the timing and the place and nothing contradicts it, but the link itself is not shown"""
 
 TWIN = """- A twin is a server, site or service of the same kind that stayed healthy. If the suspected cause is absent there too, that SUPPORTS
@@ -98,7 +99,10 @@ First decide what kind of ticket this is. Not every ticket is an incident.
   file and the line. Read that code with read_file, and ask how the failing line could get this input. Then look for changes about the same
   subject: one of them may have caused the bug, or may already fix it. If the code is different now, the person may use an older copy.
 - Request or other: conclude at once, and say what is asked and what it would touch.
-For the last two, conclude as soon as you know enough. For a question that does not fit, write in could_not_check that it does not apply.
+Does the ticket already explain the cause? Then do not start over. The person has often tested it, so take each step of the explanation as a claim
+to check: which file, line, value or measurement would show it? Look at exactly that, and say for each step whether it is confirmed, wrong, or
+could not be checked. That is worth more than a new theory. If you confirm every step that can be checked, say so plainly.
+For the last two kinds, conclude as soon as you know enough. For a question that does not fit, write in could_not_check that it does not apply.
 
 Work like an experienced engineer, one step at a time:
 1. Have a theory, and say what you should see if it is right and what would speak against it.
@@ -147,7 +151,8 @@ SPECIALISTS = {
 - Merged is not the same as live. Say when it was merged, and that the deployment log must show when it went live.
 - For an error trace, read the failing file with read_file and the text of the failing line. Then compare every change you find with that line:
   a change that handles the same case may already be the fix. Never call a change unrelated only because it is in another file.
-- "Nothing found" can mean that the project name is wrong. Say so."""},
+- If a project or file does not exist, the tool shows names that are close. Use one of those, and do not guess again.
+- What a function returns is often in its last lines. Read a function to its end before you say what it does."""},
     "ask_deployments": {
         "title": "Deployment specialist", "tools": ("search_deployments", "explain_deployment"),
         "asks": "Ask the deployment specialist, who reads the log of everything that people deployed, restarted or repaired",
@@ -257,7 +262,8 @@ WRITER = f"""You write the incident report from an investigation, for the engine
 A cause needs evidence for each step: what is wrong, since when, what started it, and how. Say which of these steps are missing.
 Do not leave out something useful because it does not fit. Put it in as a doubt.
 If the investigator says that this is no incident, say that in the first sentence of the summary, and leave out measurements of services that
-have nothing to do with it. For a software bug, name the file and the line that fails, and any change that may cause it or already fix it.
+have nothing to do with it. If the ticket already explains the cause, say so, and say which steps of that explanation were confirmed, which were
+wrong and which could not be checked. Do not present the explanation as your own discovery. For a software bug, name the file and the line that fails, and any change that may cause it or already fix it.
 Evidence that says AT OR NEAR ITS MAXIMUM is a warning. If it is about the service of the ticket, it must be one of your findings.
 What is broken and what may have started it can be different causes. Give a possible trigger its own entry, with its own confidence.
 

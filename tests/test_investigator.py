@@ -27,7 +27,7 @@ from investigator.snapshot import (also_live, clear_levels, clear_matches, find_
                                    read_alarms, told, words_for)
 from investigator.sources import AlarmLog, DeploymentLog, Metrics, SourceError, check_no_future, log_entries, summarise, ticket_at
 from investigator.storage import AlreadyRunning, open_store
-from investigator.tools import (TOOLS, Arguments, ToolError, Context, Evidence, Tool, changed_settings, describe_levels, metric_query, names_any,
+from investigator.tools import (TOOLS, Arguments, ToolError, Context, Evidence, Tool, changed_settings, describe_levels, end_of_block, metric_query, names_any,
                                 really_changed, share_out, split_patch, tidy_log, tidy_ticket)
 
 AS_OF = datetime(2026, 6, 1, 18, 17, tzinfo=timezone.utc)
@@ -762,6 +762,55 @@ class SmallPartsTest(unittest.TestCase):
         for bad in ("../x", "a/../../x", "/etc/x", "a?b", "a#b"):
             with self.assertRaises((ToolError, ValueError)):
                 read(file=bad)
+
+    def test_a_function_is_shown_to_its_end(self):
+        """From our real case: the proof was 'return 0' in the last line, and the reader stopped 15 lines before it. The AI asked nine times."""
+        body = [f"\t\t$step{n} = {n};" for n in range(40)]
+        code = ["<?php", "class Hooks {", "\t/** Checks */", "\tprivate function spacingCheck( $user ) {", *body, "\t\treturn $wait * 0;", "\t}", "", "\tfunction other() {", "\t}"]
+
+        class Web(FakeWeb):
+            def body(self, url, params):
+                return base64.b64encode("\n".join(code + ["\t// x"] * 300).encode()) if "/+/v" in url else super().body(url, params)
+
+        def read(**asked):
+            return TOOLS["read_file"].run(Context(Web(), "T1", AS_OF, "x"), TOOLS["read_file"].arguments(project="a/b", file="x.php", **asked))[0].summary
+        found = read(word="spacingCheck")
+        self.assertIn("45: \t\treturn $wait * 0;", found)
+        self.assertNotIn("function other", found)
+        self.assertIn("The file goes on. Line 47 and later are not shown", found)
+        self.assertIn("return $wait", read(line=4))
+        self.assertEqual(end_of_block(["def a():", "    x", "", "    return 1", "b = 2"], 0), 2 + 1)
+        self.assertEqual(end_of_block(["x = 1", "    y"], 0), 0)
+
+    def test_a_wrong_project_or_path_is_not_an_empty_answer(self):
+        """From two real cases: three invented project names gave 'nothing found', and a right name was shown in small letters."""
+        class Web(FakeWeb):
+            def request(self, method, url, params=None, data=None):
+                if "/projects/" in url and not url.endswith("/projects/") and "crm" in url:
+                    raise httpx.HTTPStatusError("404", request=httpx.Request("GET", url), response=httpx.Response(404))
+                return super().request(method, url, params, data)
+
+            def body(self, url, params):
+                if "/projects/" in url:
+                    return b")]}'\n" + json.dumps({"wikimedia/old/civicrm": {"state": "READ_ONLY"}, "wikimedia/fundraising/crm/civicrm": {"state": "ACTIVE"}}).encode()
+                if "CURRENT_FILES" in str(params) or params.get("o"):
+                    return b")]}'\n" + json.dumps([{"revisions": {"r": {"files": {"includes/backend/Nope.php": {}, "other.php": {}}}}}]).encode()
+                return b")]}'\n[]" if "/changes/" in url else super().body(url, params)
+        context = Context(Web(), "T1", AS_OF, "x")
+
+        def changes(project):
+            return TOOLS["search_changes"].run(context, TOOLS["search_changes"].arguments(project=project, start="2026-05-01", end="2026-06-01", words=["x1"]))[0]
+        with self.assertRaisesRegex(ToolError, "has no project 'wikimedia/civicrm'.*close: wikimedia/fundraising/crm/civicrm, wikimedia/old/civicrm"):
+            changes("wikimedia/civicrm")
+        self.assertIn("Changes in mediawiki/extensions/FlaggedRevs matching", changes("mediawiki/extensions/FlaggedRevs").summary)
+        with self.assertRaisesRegex(ToolError, "A file with this name is at: includes/backend/Nope.php"):
+            TOOLS["read_file"].run(context, TOOLS["read_file"].arguments(project="a/b", file="includes/nope.php"))
+
+    def test_a_bug_report_gets_no_map_from_common_words(self):
+        """From a real case: a bug in the code got maps of 'help' and 'edit-check'."""
+        text = "Users are not promoted if the edit spacing check ran\n\n**Steps to replicate the issue:**\n\nMake an edit. Found with the help of AI"
+        ranked = rank_services(text, ["help", "edit-check", "citoid"])
+        self.assertEqual((ranked[0][0], clear_matches(ranked, text)), ("edit-check", []))
 
     def test_a_search_with_words_can_go_back_for_years(self):
         def search(start, words):
