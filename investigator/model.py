@@ -115,6 +115,7 @@ class Rehearsal:
             ("find_service", {"name": service}),
             ("read_metric", {"measurement": "container_memory_working_set_bytes", "days": 2, **named}),
             ("explain_deployment", {"service": service, "when": live}),
+            ("search_alarms", {"words": [service], **week}),
             ("search_deployments", {"words": [service], **week}),
             ("search_changes", {"project": "operations/deployment-charts", "words": [service], **week}),
             ("read_change", {"number": change}),

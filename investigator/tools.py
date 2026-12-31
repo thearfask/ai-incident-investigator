@@ -13,7 +13,7 @@ from typing import Annotated, Any, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from .sources import GERRIT, GITILES, KNOWN, PHABRICATOR, DeploymentLog, Gerrit, Metrics, Phabricator, SourceError, gerrit_time, ticket_at
+from .sources import CALLS, GERRIT, GITILES, GRAFANA, KNOWN, PHABRICATOR, AlarmLog, DeploymentLog, Gerrit, Metrics, Phabricator, SourceError, gerrit_time, ticket_at
 
 MAX_ROWS = 30
 CODE_LIMIT = 7000  # characters of code shown for one change, or 12000 for one chosen file
@@ -132,6 +132,12 @@ class SearchDeployments(Period):
     """At most 31 days."""
     words: list[Word] = Field(default=[], max_length=6, description="An entry matches if it has any of these. "
                               "Leave empty to see everything, best for a few hours only")
+
+
+class SearchAlarms(Period):
+    """At most 31 days. Without words, at most one day."""
+    words: list[Word] = Field(default=[], max_length=6, description="A service, a server or the name of an alarm, any of them. "
+                              "Leave empty to see every alarm of a few hours, of all services")
 
 
 class SearchChanges(Period):
@@ -304,6 +310,8 @@ def metric_query(name, chosen, days):
         return f"min by (instance, job) ({inside})", "1 is reachable"
     if "(counter)" in KNOWN.get(name, "") or (name not in KNOWN and re.search(r"_(total|count|sum|bucket)$", name)):
         window, unit = ("1d", "per day") if days >= 4 else ("1h", "per hour")
+        if name == "envoy_cluster_upstream_rq_xx":
+            return f"sum by (site, envoy_cluster_name, envoy_response_code_class) (increase({name}{{{chosen},{CALLS}}}[{window}]))", unit
         by = "site, envoy_response_code_class" if name.endswith("rq_xx") else "site"
         return f"sum by ({by}) (increase({inside}[{window}]))", unit
     if name.startswith("kube_"):
@@ -423,6 +431,70 @@ def search_deployments(context, asked: SearchDeployments):
              "action that does not name the service. To see everything, leave the words empty and ask for a few hours."] if others else []
     return listing("deployment log", asked.words, start, end, matches if words else tidy_log(entries), complete,
                    f"{len(entries)} entries checked", "https://sal.toolforge.org/production", notes)
+
+
+ALARM = re.compile(r"^\[\w+(?::\d+)?\]\s+(.+?)(?:\s+\((.*)\))?\s*$", re.DOTALL)  # [firing] Name (short text - long text)
+QUIET = timedelta(hours=12)  # an alarm that is silent for longer than this, and then goes off, counts as a new time
+
+
+def group_alarms(lines):
+    """Puts the messages of one alarm together, because one problem can send hundreds. Those that began last come last."""
+    groups = {}
+    for when, place, status, text in lines:
+        found = ALARM.match(text.strip())
+        name, detail = (shorten(found[1], 80), found[2] or "") if found else (shorten(text, 80), "")
+        short, _, long = detail.partition(" - ")
+        detail = short if not long.strip(" -,") or long.startswith(short) else detail  # often the same words twice
+        group = groups.setdefault(name, {"name": name, "times": [], "ended": None, "places": set(), "detail": "", "messages": 0})
+        if status == "resolved" or text.startswith("[resolved"):
+            group["ended"] = when
+            continue
+        times = group["times"]
+        if times and when - times[-1][1] <= QUIET:
+            times[-1][1] = when
+        else:
+            times.append([when, when])
+        group["messages"] += 1
+        group["places"] |= {place} if place and place != "unknown" else set()
+        group["detail"] = detail or group["detail"]
+    return sorted((g for g in groups.values() if g["times"]), key=lambda g: g["times"][-1][0])
+
+
+def describe_alarm(group):
+    first, last = group["times"][0][0], group["times"][-1][1]
+    starts = [f"{a:%m-%d %H:%M}" for a, _ in group["times"]]
+    began = f"went off {starts[0]}" if len(starts) == 1 else f"went off {len(starts)} separate times, the latest from {', '.join(starts[-4:])}"
+    ended = f"end reported {group['ended']:%m-%d %H:%M}" if group["ended"] and group["ended"] >= last else "no end was reported after that"
+    places = sorted(group["places"])
+    where = f", on {', '.join(places)}" if 0 < len(places) <= 3 else f", on {len(places)} servers or addresses" if places else ""
+    page = " THIS ONE CALLS AN ENGINEER, so monitoring takes it seriously." if "#page" in group["detail"] else ""
+    return (f"- {group['name']}:{page} {began}. {group['messages']} message{'s' if group['messages'] > 1 else ''}, first {first:%m-%d %H:%M}, last {last:%m-%d %H:%M}, {ended}{where}. "
+            f"Last text: {shorten(group['detail'], 180) or 'none'}")
+
+
+@tool("Which of Wikimedia's own alarms went off, and in what order?")
+def search_alarms(context, asked: SearchAlarms):
+    start, end = asked.limited(context.as_of)
+    if not asked.words and end - start > timedelta(days=1, minutes=1):
+        raise ToolError("Without words, ask for one day or less. All services together send hundreds of alarms a day")
+    log = AlarmLog(context.http)
+    lines, complete = log.between(start, end, asked.words)
+    groups = group_alarms(lines)
+    title = (f"Alarms {'with ' + ', '.join(asked.words) if asked.words else 'of all services'}, {start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M} UTC, "
+             f"{len(lines)} messages")
+    if not groups:
+        known = log.has_lines(start, end)
+        return [Evidence(source="alarms", quality="empty" if known else "partial", link=GRAFANA, summary=f"{title}: no alarm went off. " + (
+            "This does not mean that nothing was wrong: there may be no alarm for it, or its text does not have these words." if known else
+            "But the log holds no lines at all for this period, so this says nothing."))]
+    shown = groups[-MAX_ROWS:]
+    text = [f"{title}: {len(groups)} different alarms, the one that began last is at the bottom"
+            + (f". Only the last {len(shown)} are shown" if len(shown) < len(groups) else "")]
+    text += [] if complete else ["Warning: there were more messages than could be read, so the oldest are missing."]
+    text += [describe_alarm(g) for g in shown]
+    summary = "\n".join(text)
+    return [Evidence(source="alarms", summary=shorten(summary, 13500), link=GRAFANA,
+                     quality="complete" if complete and len(shown) == len(groups) and len(summary) <= 13500 else "partial")]
 
 
 @tool("Which code or configuration changes went in?")
@@ -590,6 +662,10 @@ def read_change(context, asked: ReadChange):
     state = f"merged {merged:%Y-%m-%d %H:%M} UTC. It may have gone live later" if merged else "not merged at this time"
     lines = [f"Change {asked.number} in {change['project']}, {state}", ""]
     if asked.file or asked.word:
+        lines += [f"About: {shorten(latest['commit']['message'], 400)}", ""]
+        if asked.file and len(names) > 1:
+            others = [f"{f['file']} (+{f['added']} -{f['removed']})" for f in files if f["file"] != asked.file]
+            lines += [f"You asked for one file. NOT SHOWN, but also changed: {shorten('; '.join(others), 1500)}", ""]
         files = [f for f in files if asked.file in (None, f["file"])]
     else:
         lines += [shorten(latest["commit"]["message"], 1500), ""]

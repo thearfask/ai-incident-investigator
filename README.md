@@ -38,7 +38,7 @@ flowchart LR
     D <--> Chat[Chat<br/>AI]
 ```
 
-1. **Map.** Our code reads the ticket, finds the service and runs standard health checks. No AI, no cost.
+1. **Map.** Our code reads the ticket, finds the service, runs standard health checks, and collects the alarms that went off. No AI, no cost.
 2. **Investigate.** The AI states a theory, picks a tool to test it, reads the answer, and repeats. Our code sends it back if it wants to stop too early.
    It first decides what the ticket is. A software bug is followed into the code instead of the servers, and a plain request ends the run early.
 3. **Write and check.** One AI writes the report from the evidence. A second one reviews each claim, and our code removes what the evidence contradicts.
@@ -52,7 +52,7 @@ You choose for each run:
 
 | Specialist | Looks at | Tools |
 |---|---|---|
-| Grafana | Health, errors, restarts, memory, CPU, traffic, disks, databases | `find_service`, `read_metric`, `take_snapshot` |
+| Grafana | Health, errors, restarts, memory, CPU, traffic, disks, databases, calls to other services, alarms | `find_service`, `read_metric`, `search_alarms`, `take_snapshot` |
 | Gerrit | What a code or configuration change really does, old -> new, and what a file says at that moment | `search_changes`, `read_change`, `read_file` |
 | Deployments | Who deployed, restarted or repaired what, and when | `search_deployments`, `explain_deployment` |
 

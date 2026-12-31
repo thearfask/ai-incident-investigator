@@ -6,3 +6,4 @@ data/
 answers/
 _to_delete/
 .claude/
+check_sources.py

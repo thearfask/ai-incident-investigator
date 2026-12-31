@@ -23,9 +23,9 @@ from investigator.agent import investigate
 from investigator.prompts import QUESTIONS, Report
 from investigator.gateway import Gateway
 from investigator.model import Model, Rehearsal, count_tokens
-from investigator.snapshot import (also_live, clear_levels, find_candidates, rank_services, same_action, slow_change, ticket_servers, timeline,
-                                   told, words_for)
-from investigator.sources import DeploymentLog, Metrics, SourceError, check_no_future, log_entries, summarise, ticket_at
+from investigator.snapshot import (also_live, clear_levels, clear_matches, find_candidates, rank_services, same_action, slow_change, ticket_servers, timeline,
+                                   read_alarms, told, words_for)
+from investigator.sources import AlarmLog, DeploymentLog, Metrics, SourceError, check_no_future, log_entries, summarise, ticket_at
 from investigator.storage import AlreadyRunning, open_store
 from investigator.tools import (TOOLS, Arguments, ToolError, Context, Evidence, Tool, changed_settings, describe_levels, metric_query, names_any,
                                 really_changed, share_out, split_patch, tidy_log, tidy_ticket)
@@ -202,10 +202,10 @@ class WatchTest(unittest.TestCase):
         run, saved, text = self.go(strict=True)
         self.assertEqual((run.status, run.error, watch.totals(run.events)["cost"]), ("finished", None, 0))
         groups = watch.laps(saved.events)
-        self.assertEqual([g["ai"] and g["ai"]["purpose"] for g in groups], [None, *["Turn"] * 9, "Report", "Review"])
+        self.assertEqual([g["ai"] and g["ai"]["purpose"] for g in groups], [None, *["Turn"] * 10, "Report", "Review"])
         used = [g["ai"]["answer"]["tool"] for g in groups[1:10]]
         self.assertEqual(used[0], "conclude")  # too early, so our code sent it back
-        self.assertEqual(set(used), {"conclude", "find_service", "read_metric", "explain_deployment", "search_deployments", "search_changes", "read_change"})
+        self.assertEqual(set(used), {"conclude", "find_service", "read_metric", "search_alarms", "explain_deployment", "search_deployments", "search_changes", "read_change"})
         self.assertTrue(groups[0]["web"] and groups[0]["evidence"][0]["id"] == "E1")
         self.assertNotIn("secret-token", text)
         call = groups[3]["ai"]
@@ -525,6 +525,18 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(rank_services("Gerrit down\nhttps://gerrit.wikimedia.org", names)[0][0], "gerrit")
         self.assertEqual(rank_services("Nothing known here", names), [])
 
+    def test_a_weak_match_gets_no_map(self):
+        """From two real tickets: a wish for fonts got a map of mw-script, and an error in a bot a map of oncall."""
+        names = ["mw-script", "oncall", "citoid", "citoid-next", "eventstreams"]
+        fonts = rank_services("Enable shared webfonts for la.ws\n\nregarding the use of Gothic scripts", names)
+        trace = rank_services("newitem.py does not work\n\nin callee, in the script documentation", names)
+        self.assertEqual((fonts[0][0], clear_matches(fonts), clear_matches(trace)), ("mw-script", [], []))
+        self.assertEqual(clear_matches(rank_services("Broken references\n\nit seems that citoid is slow", names))[0], "citoid")
+        self.assertEqual(clear_matches(find_candidates(Context(SickService(), "T1", AS_OF, "x"), "eventstreams gives 502")), ["eventstreams"])
+
+    def test_a_line_that_is_always_zero_has_one_level(self):
+        self.assertEqual(len(summarise([(i * 60, 0.0) for i in range(100)])["levels"]), 1)
+
     def test_timeline_puts_clear_changes_and_deployments_in_order(self):
         def found(*levels):
             parts = [{"from": when, "average": value} for when, value in levels]
@@ -561,7 +573,7 @@ class SnapshotTest(unittest.TestCase):
                 mock.patch.dict(os.environ, {"CONTACT_EMAIL": "me@example.org", "PHABRICATOR_TOKEN": "secret-token"}):
             shot = watch.snapshot("T427839", AS_OF, folder=folder)
             text = next(watch.Path(folder).glob("*.json")).read_text()
-        health, story = (e["summary"] for e in shot["evidence"])
+        health, story, alarms = (e["summary"] for e in shot["evidence"])
         self.assertEqual(shot["service"], "eventstreams")
         self.assertIn("Memory of the fullest container (% of the memory limit)\n- eqiad: now 99.", health)
         self.assertIn("eqiad had 10 times codfw", health)
@@ -643,6 +655,10 @@ class SmallPartsTest(unittest.TestCase):
             self.assertIn('upstream_timeout: "0s"', text)
             self.assertIn("200 lines were only moved", text)
             self.assertNotIn("timeout: 17s", text)
+        # From our real case: one of six files was read, and the answer did not say that there were others. The AI then called the change harmless.
+        text = TOOLS["read_change"].run(context, TOOLS["read_change"].arguments(number=500, file="values.yaml"))[0].summary
+        self.assertIn("About: First idea", text)
+        self.assertIn("NOT SHOWN, but also changed: vendor/lib_1.tpl (+0 -200); vendor/lib_2.tpl (+201 -0)", text)
 
     def test_a_ticket_about_a_server(self):
         alert = ("DiskSpace\n* summary: Disk space gerrit2003:9100:/ 3.822% free\n* instance: gerrit2003:9100\n"
@@ -681,8 +697,9 @@ class SmallPartsTest(unittest.TestCase):
                 return json.dumps({"status": "success", "data": {"result": result}}).encode()
 
         context = Context(Server(), "T427839", AS_OF, "x")
-        health, story = TOOLS["take_snapshot"].run(context, TOOLS["take_snapshot"].arguments(service="gerrit2003"))
+        health, story, alarms = TOOLS["take_snapshot"].run(context, TOOLS["take_snapshot"].arguments(service="gerrit2003"))
         self.assertIn("Free disk space (% of the disk)\n- /", health.summary)
+        self.assertIn("The alarms could not be read, so nothing is known", alarms.summary)
         self.assertIn("- /: now 3.8", health.summary)
         self.assertNotIn("times /", health.summary)
         self.assertRegex(story.summary, r"HEALTH  Free disk space in / fell from about 40 to about 3.8")
@@ -859,6 +876,122 @@ class FakeGrafana:
             return FakeReply({"status": "success", "data": {"result": [
                 {"metric": {name: "up", "site": "eqiad", "prometheus": "k8s"}, "value": [0, "3"]}]}})
         return FakeReply({"status": "success", "data": ["my-eventstreams", "eventstreams", "other"]})
+
+
+MEMORY = ("[firing] KubernetesContainerReachingMemoryLimit (Container shellbox-main-647c-{pod}:shellbox-main-app is consistently using 99.83% of its "
+          "memory limit - Container shellbox-main-app in pod shellbox-constraints/shellbox-main-647c-{pod} is using it)")
+
+
+class FakeAlarms:
+    """Answers like the public log source: only lines inside the period and with the asked words, newest first, never more than the limit."""
+
+    def __init__(self, *lines):
+        self.lines, self.asked = lines, []
+
+    def request(self, method, url, params=None):
+        params = dict(params or [])
+        if url.endswith("/settings"):
+            return FakeReply({"datasources": {"Public Logs": {"type": "loki", "uid": "u2"}}})
+        self.asked.append(params)
+        inside = [(w, p, s, t) for w, p, s, t in self.lines if int(params["start"]) <= self.nano(w) < int(params["end"])]
+        found = re.search(r"`\(\?i\)(?:\.\*)?\((.*?)\)(?:\.\*)?`", params["query"])
+        if found:
+            place = "instance=~" in params["query"]
+            inside = [one for one in inside if re.search(found[1], one[1] if place else one[3], re.IGNORECASE)]
+        inside = sorted(inside, reverse=True)[:int(params["limit"])]
+        return FakeReply({"status": "success", "data": {"result": [
+            {"stream": {"channel": "alert", "instance": p, "status": s}, "values": [[str(self.nano(w)), t]]} for w, p, s, t in inside]}})
+
+    @staticmethod
+    def nano(when):
+        return int(when.timestamp()) * 10**9
+
+
+class AlarmTest(unittest.TestCase):
+    def ask(self, http, **arguments):
+        return TOOLS["search_alarms"].run(Context(http, "T1", AS_OF, "x"), TOOLS["search_alarms"].arguments(**arguments))[0]
+
+    def test_many_messages_of_one_problem_become_one_line(self):
+        start = AS_OF - timedelta(hours=6)
+        web = FakeAlarms(*[(start + timedelta(minutes=m), f"worker{m}.codfw.wmnet", "firing", MEMORY.format(pod=m)) for m in range(5)],
+                         (start + timedelta(hours=1), "worker0.codfw.wmnet", "resolved", MEMORY.format(pod=0).replace("firing", "resolved")),
+                         (start, "citoid:4003", "firing", "[firing] ProbeDown (no words here)"),
+                         (AS_OF + timedelta(minutes=1), "x", "firing", MEMORY.format(pod="future")))
+        found = self.ask(web, start="2026-05-30", end="2026-06-01", words=["shellbox"])
+        self.assertIn("5 messages, first 06-01 12:17, last 06-01 12:21, end reported 06-01 13:17, on 5 servers", found.summary)
+        self.assertEqual((found.summary.count("\n- "), found.quality), (1, "complete"))
+        self.assertNotIn("future", found.summary)
+        self.assertIn("ProbeDown", self.ask(web, start="2026-06-01", end="2026-06-01", words=["Citoid"]).summary)  # only the address has the word
+
+    def test_nothing_found_is_not_the_same_as_nothing_to_read(self):
+        other = FakeAlarms((AS_OF - timedelta(hours=1), "x", "firing", "[firing] Other (y)"))
+        period = {"start": "2026-06-01", "end": "2026-06-01", "words": ["citoid"]}
+        self.assertEqual(self.ask(other, **period).quality, "empty")
+        silent = self.ask(FakeAlarms(), **period)
+        self.assertEqual(silent.quality, "partial")
+        self.assertIn("no lines at all for this period, so this says nothing", silent.summary)
+        with self.assertRaises(ToolError):
+            self.ask(other, start="2026-05-20", end="2026-06-01")
+
+    def test_long_periods_are_read_in_pages_and_a_cut_is_admitted(self):
+        web = FakeAlarms(*[(AS_OF - timedelta(minutes=m + 1), "x", "firing", f"[firing] A{m} (z)") for m in range(25)])
+        with mock.patch.object(AlarmLog, "PAGE", 10):
+            lines, complete = AlarmLog(web).between(AS_OF - timedelta(days=30), AS_OF)
+            self.assertEqual((len(lines), complete), (25, True))
+            with mock.patch.object(AlarmLog, "MOST_PAGES", 2):
+                lines, complete = AlarmLog(web).between(AS_OF - timedelta(days=30), AS_OF)
+        self.assertEqual((len(lines), complete), (20, False))
+        self.assertTrue(all(int(p["end"]) - int(p["start"]) <= 15 * 86400 * 10**9 for p in web.asked))
+
+    def test_the_older_alarms_are_tidied_too(self):
+        """These lines are from the real log. They come from an older system, and have spaces in the name."""
+        one = AS_OF - timedelta(hours=1)
+        web = FakeAlarms((one, "crm2001", "firing", "[firing] Postfix SMTP (WARNING - Certificate expires in 20 days)"),
+                         (one, "unknown", "firing", "[firing] NELHigh (Elevated Network Error Logging events (tcp.timed_out) #page - Too high)"),
+                         (one, "cr2", "firing", "[firing] TransitBGPDown (Transit BGP session down (139.156.127.122) - ,)"))
+        text = self.ask(web, start="2026-06-01", end="2026-06-01").summary
+        self.assertIn("- Postfix SMTP: went off", text)
+        self.assertIn("- NELHigh: THIS ONE CALLS AN ENGINEER", text)
+        self.assertIn("Last text: Transit BGP session down (139.156.127.122)", text)
+        self.assertNotIn("unknown", text)
+
+    def test_words_cannot_change_the_question(self):
+        web = FakeAlarms()
+        self.ask(web, start="2026-06-01", end="2026-06-01", words=["a`} or {b", "x.y"])
+        self.assertEqual([p["query"].count("`") for p in web.asked[:2]], [2, 2])
+        self.assertIn(r"x\.y", web.asked[0]["query"])
+
+    def test_the_map_shows_new_alarms_apart_from_usual_ones(self):
+        hour = timedelta(hours=1)
+        web = FakeAlarms((AS_OF - 90 * hour, "w", "firing", "[firing] SlowProbe (citoid is slow)"),
+                         (AS_OF - 2 * hour, "w", "firing", "[firing] ZoteroDown (zotero is down)"),
+                         *[(AS_OF - 2 * hour - timedelta(days=d), "w", "firing", "[firing] AlwaysOn (old)") for d in (0, 1, 7)])
+        found, events = read_alarms(Context(web, "T1", AS_OF, "x"), "citoid", AS_OF)
+        named, wide = found.summary.split("Alarms of ANY service")
+        self.assertIn("SlowProbe", named)
+        self.assertIn("- ZoteroDown: went off 06-01 16:17", wide)
+        self.assertIn("they did then too: AlwaysOn", wide)
+        self.assertEqual([(kind, text) for _, kind, text in events], [("ALARM", "SlowProbe: citoid is slow")])
+        self.assertEqual(found.quality, "complete")
+
+    def test_an_alarm_that_comes_back_all_the_time_gets_one_line(self):
+        """From our real case: 'out of memory' came back 14 times, and was the best clue, but the timeline left it out without a word."""
+        web = FakeAlarms(*[(AS_OF - timedelta(days=d), "w", "firing", "[firing] OomKilled (citoid was killed)") for d in range(1, 15)],
+                         (AS_OF - timedelta(hours=1), "w", "firing", "[firing] CitoidDown (citoid is down)"))
+        found, events = read_alarms(Context(web, "T1", AS_OF, "x"), "citoid", AS_OF)
+        self.assertEqual([text for _, _, text in events if "Oom" in text], ["OomKilled, for the 14th time since 05-18 18:17: citoid was killed"])
+        self.assertEqual(found.summary.count("CitoidDown"), 1)  # not again under the alarms of any service
+
+    def test_a_ticket_older_than_the_alarm_log(self):
+        """From our real case: the log no longer had the day of the ticket, and the map said 'none'."""
+        found, events = read_alarms(Context(FakeAlarms(), "T1", AS_OF, "x"), "eventstreams", AS_OF)
+        self.assertEqual((found.summary.count("- not known"), found.quality, events), (2, "partial", []))
+        self.assertNotIn("- none", found.summary)
+
+    def test_failed_calls_name_the_other_service(self):
+        level = {"levels": [{"from": "2026-05-02 00:00", "average": 1}, {"from": "2026-05-20 07:58", "average": 8}], "points": [[0, 1]]}
+        sign = {"name": "Failed calls to", "unit": "% of the calls to it", "where": {"zotero": {"month": level, "day": {"levels": level["levels"][-1:], "points": [[0, 1]]}}}}
+        self.assertEqual(timeline([sign], [], [], AS_OF)[0][2], "Failed calls to zotero rose from about 1 to about 8 % of the calls to it")
 
 
 class MetricsTest(unittest.TestCase):
@@ -1065,8 +1198,8 @@ class GatewayTest(unittest.TestCase):
                         ask_for("read_change", number=500), DONE])
         version, report = self.run_agent(model)
         self.assertEqual([c["cause"] for c in report["causes"]], ["Timeout change"])
-        self.assertEqual(report["evidence"], ["E1", "E2", "E3", "E4", "E5"])
-        self.assertEqual(report["starter"], ["E1", "E2", "E3"])  # the ticket and the map
+        self.assertEqual(report["evidence"], ["E1", "E2", "E3", "E4", "E5", "E6"])
+        self.assertEqual(report["starter"], ["E1", "E2", "E3", "E4"])  # the ticket and the map
         self.assertEqual(report["questions"], 4)
         self.assertAlmostEqual(report["cost"], 0.005)  # 3 turns, report, check
         self.assertIsNone(self.store.running(self.case["id"]))
@@ -1140,7 +1273,7 @@ class GatewayTest(unittest.TestCase):
         self.assertIn("The Grafana specialist answers: It rose at 16:44", lead)
         self.assertIn("Also noticed: codfw is fine", lead)
         self.assertNotIn("E99", lead)  # evidence that does not exist never reaches the lead
-        self.assertIn("You have no such tool. Use one of: find_service, read_metric, take_snapshot", model.shown[3])
+        self.assertIn("You have no such tool. Use one of: find_service, read_metric, search_alarms, take_snapshot", model.shown[3])
         self.assertNotIn("The map, only a starting point", model.shown[1])  # a specialist starts with the ticket and the question only
         self.assertIn("Ask one of ask_grafana, ask_gerrit, ask_deployments", model.shown[6])
         self.assertTrue({"E4", "E6", "E7"} <= set(report["evidence"]))
@@ -1345,10 +1478,10 @@ class TracingTest(unittest.TestCase):
             _, report = investigate(open_store("memory://"), web, "T427839", AS_OF, "secret-token", script, script, say=lambda _: None)
             tracing.stop()
         rehearsal = sent.get_finished_spans()
-        self.assertEqual((report["cost"], report["questions"]), (0, 9))
+        self.assertEqual((report["cost"], report["questions"]), (0, 10))
         self.assertFalse([url for url, _ in web.calls if "openai" in url])
         kinds = [s.attributes.get("langfuse.observation.type") for s in rehearsal]
-        self.assertEqual((kinds.count("generation"), kinds.count("tool")), (11, 9))
+        self.assertEqual((kinds.count("generation"), kinds.count("tool")), (12, 10))
         self.assertIn("rehearsal-no-ai", [s.attributes.get("langfuse.observation.model.name") for s in rehearsal])
         self.assertEqual(len({s.context.trace_id for s in spans.values()}), 1)
         self.assertIsNone(spans[tracing.RUN_NAME].parent)

@@ -301,6 +301,7 @@ KNOWN = {
     "kube_deployment_status_replicas_unavailable": "copies of the service that are down",
     "envoy_http_downstream_rq_xx": "HTTP replies by class, label envoy_response_code_class (counter)",
     "envoy_http_downstream_rq_total": "HTTP requests received (counter)",
+    "envoy_cluster_upstream_rq_xx": "replies this service got from the services it calls, by class, label envoy_cluster_name (counter)",
     "up": "1 if monitoring can reach it",
     "node_filesystem_avail_bytes": "free disk space, label mountpoint",
     "node_memory_MemAvailable_bytes": "free memory on a server",
@@ -310,6 +311,8 @@ KNOWN = {
     "mysql_global_status_threads_connected": "database connections",
     "mysql_slave_status_seconds_behind_master": "replication delay",
 }
+# Names in envoy_cluster_name that are not another service: the service itself, and helpers beside it.
+CALLS = 'envoy_cluster_name!~"LOCAL_.*|admin_interface|otel_collector.*"'
 MAX_POINTS = 1000  # enough to see a problem of an hour in a month
 QUOTED = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
 
@@ -379,7 +382,7 @@ def levels(values, most=6):
             before, after = (sums[i] - sums[a]) / (i - a), (sums[b] - sums[i]) / (b - i)
             gain = (after - before) ** 2 * (i - a) * (b - i) / (b - a)
             # It must be a real step: a quarter higher or lower, and not just the usual going up and down.
-            if abs(after - before) >= 0.25 * max(abs(before), abs(after)) and gain >= 0.15 * spread and (not found or gain > found[0]):
+            if abs(after - before) >= 0.25 * max(abs(before), abs(after)) and gain > 0 and gain >= 0.15 * spread and (not found or gain > found[0]):
                 found = (gain, i)
         return found
 
@@ -510,3 +513,65 @@ class Metrics:
             "series_total": len(lines), "series": lines[:max_series],
             "note": None if lines else "No data. This does not mean that nothing was wrong.",
         }
+
+
+# ---------------------------------------------------------------- Alarms
+
+class AlarmLog:
+    """Every message of Wikimedia's own alarms, from the public log source inside Grafana. It goes back about half a year."""
+    PAGE, MOST_PAGES, CHUNK = 1000, 5, timedelta(days=15)
+
+    def __init__(self, http):
+        self.http, self._address = http, None
+
+    def _get(self, url, params=None):
+        try:
+            return self.http.request("GET", url, params=params).json()
+        except httpx.HTTPStatusError as error:
+            detail = error.response.text[:200].replace("\n", " ")
+            raise SourceError(f"HTTP {error.response.status_code}: {detail}") from error
+
+    def _read(self, query, start, end, limit):
+        """The newest lines of a period, as (when, server or address, status, text). The moment 'end' itself is not included."""
+        if self._address is None:
+            found = self._get(f"{GRAFANA}/api/frontend/settings").get("datasources") or {}
+            uid = next((s["uid"] for s in found.values() if s.get("type") == "loki" and s.get("uid")), None)
+            if not uid:
+                raise SourceError("Grafana offers no public log source")
+            self._address = f"{GRAFANA}/api/datasources/proxy/uid/{uid}/loki/api/v1/query_range"
+        body = self._get(self._address, [("query", query), ("start", str(start)), ("end", str(end)), ("limit", str(limit)), ("direction", "backward")])
+        if body.get("status") != "success":
+            raise SourceError(str(body.get("error") or body)[:200])
+        return [(int(moment), one["stream"].get("instance", ""), one["stream"].get("status", ""), text)
+                for one in body["data"]["result"] for moment, text in one["values"]]
+
+    def has_lines(self, start, end):
+        """Does the log hold anything for this period? If not, 'nothing found' says nothing."""
+        return bool(self._read('{channel="alert"}', _nano(start), _nano(end), 1))
+
+    def between(self, start, end, words=()):
+        """Returns (lines from old to new, whether all of them were read). A word can be in the text or in the server name."""
+        queries = ['{channel="alert"}']
+        if words:
+            wanted = "|".join(re.escape(w.replace("`", "")) for w in words)
+            queries = [f'{{channel="alert"}} |~ `(?i)({wanted})`', f'{{channel="alert",instance=~`(?i).*({wanted}).*`}}']
+        lines, complete = set(), True
+        for query in queries:
+            last = end
+            while last > start:
+                first = max(start, last - self.CHUNK)
+                stop = _nano(last)
+                for _ in range(self.MOST_PAGES):
+                    page = self._read(query, _nano(first), stop, self.PAGE)
+                    lines.update(page)
+                    if len(page) < self.PAGE:
+                        break
+                    stop = min(row[0] for row in page)
+                else:
+                    complete = False
+                last = first
+        return [(datetime.fromtimestamp(row[0] / 10**9, timezone.utc), *row[1:]) for row in sorted(lines)], complete
+
+
+def _nano(moment):
+    return int(moment.timestamp()) * 10**9

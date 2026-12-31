@@ -242,9 +242,9 @@ def answers_tab(run):
 
 
 def map_tab(run):
-    found = [e for e in run.events if e["kind"] == "evidence" and e["source"] in ("ticket", "vital signs", "timeline")]
+    found = [e for e in run.events if e["kind"] == "evidence" and e["source"] in ("ticket", "vital signs", "timeline", "alarms")]
     st.write("What the investigator was given at the start. Our code made it, without AI. It only helps to choose a direction.")
-    show_evidence(found[:3])
+    show_evidence(found[:4])
 
 
 def show_step(ai):
@@ -543,7 +543,7 @@ def exam_page():
                 st.rerun()
 
 
-KINDS = {"TICKET": "🎫 Ticket", "SIGN": "📈 Health", "LIVE": "🚀 Went live", "MERGED": "🔀 Merged"}
+KINDS = {"TICKET": "🎫 Ticket", "SIGN": "📈 Health", "ALARM": "🚨 Alarm", "LIVE": "🚀 Went live", "MERGED": "🔀 Merged"}
 
 
 def snapshot_page():
@@ -574,9 +574,12 @@ def snapshot_page():
     if not shot:
         return
     if not shot["evidence"]:
-        st.warning("No service name shares a word with this ticket. Type the name of the service above and try again.")
+        weak = ", ".join(name for name, *_ in shot["candidates"][:5])
+        st.warning("No service clearly fits this ticket, so there is no map. It may be a request or a software bug. If it is about a service, type its name "
+                   f"above and try again. Weak matches: {weak or 'none'}")
+        st.code(shot["ticket_text"], language=None, wrap_lines=True)
         return
-    health, story = shot["evidence"]
+    health, story, *more = shot["evidence"]  # an older snapshot has no alarms
     others = ", ".join(name for name, *_ in shot["candidates"] if name != shot["service"])
     st.subheader(f"{shot['ticket']}: {shot['service']}")
     st.caption(f"Taken in {shot['seconds']} s with {shot['requests']} web requests. Is this the wrong service? Others that fit: {others or 'none'}")
@@ -597,7 +600,7 @@ def snapshot_page():
                 column.caption(f"{title} (UTC)")
                 column.line_chart(rows, x="time", y="value", color="site", x_label="", y_label="", height=190)
     with reading:
-        text = health["summary"] + "\n\n" + story["summary"]
+        text = "\n\n".join(e["summary"] for e in (health, story, *more))
         st.write(f"{len(text):,} characters, about {round(len(text) / 3.3):,} tokens. Could **you** form a theory from this?")
         st.code(text, language=None, wrap_lines=True)
     with ticket_text:

@@ -89,7 +89,7 @@ then, and what is healthy. A root cause is a bonus, because the data here is lim
 unrelated problem that you meet on the way is worth a mention, but it is not the answer.
 
 You get the ticket and a map. The map was made by a program, without thinking: standard vital signs of the service that is probably
-meant, and what changed around it. Use it to choose a direction, not as proof. It can point the wrong way: the service may be the wrong
+meant, the alarms that went off, and what changed around it. Use it to choose a direction, not as proof. It can point the wrong way: the service may be the wrong
 one, a change that does not name the service is missing, and close in time is not a cause. Find the truth yourself, with the tools.
 
 First decide what kind of ticket this is. Not every ticket is an incident.
@@ -111,6 +111,7 @@ Follow trails to the end:
 - A deployment before it got worse? Ask what was in it, compared with the deployment before.
 - A suspicious change? Read what it really does. Its title may say little. Look for the missing part if something was not shown.
 - Then ask how exactly that could produce these symptoms, and whether the timing and the affected site fit.
+- Calls to another service fail? Then that service may be the sick one. Look at it with take_snapshot, and ask which of the two failed first.
 - If it does not fit, say so, and look wider: general deployments, traffic, limits, another service it depends on.
 - Try to disprove your favourite theory at least once.
 
@@ -128,10 +129,12 @@ Read measurements with care:
 
 SPECIALISTS = {
     "ask_grafana": {
-        "title": "Grafana specialist", "tools": ("find_service", "read_metric", "take_snapshot"),
-        "asks": "Ask the Grafana specialist, who reads measurements: health, errors, restarts, memory, CPU, traffic, disks, databases",
+        "title": "Grafana specialist", "tools": ("find_service", "read_metric", "search_alarms", "take_snapshot"),
+        "asks": "Ask the Grafana specialist, who reads measurements: health, errors, restarts, memory, CPU, traffic, disks, databases, calls to other services, and alarms",
         "knows": """- Start with find_service if you are not sure of the exact name or of what is measured.
 - Give numbers with their unit, the site and the exact time of a change. Say what is normal, so that the lead can see what is not.
+- For calls to other services, read envoy_cluster_upstream_rq_xx: it shows for each called service how many calls came back as 2xx or 5xx.
+- An alarm says when monitoring noticed, which can be later than when it began. An alarm that is always on is not news.
 - Compare sites or servers of the same kind. A healthy twin is as useful as a sick one.
 - Something that sits at its limit cannot rise any more, so a flat line there is not healthy. Look at restarts beside it.
 - Look at two time scales: the last days for the slow build-up, the last hours for the exact moment."""},

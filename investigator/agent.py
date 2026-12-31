@@ -21,9 +21,9 @@ from . import tracing
 from .gateway import Gateway
 from .prompts import (CHECKER, INVESTIGATOR, LAST_CALL, LOOK_FURTHER, QUESTIONS, REPORT_BACK, SPECIALIST, SPECIALISTS, TEAM, THOUGHTS, WRITER, Conclusion,
                       Report, Review, SpecialistAnswer)
-from .snapshot import find_candidates
+from .snapshot import clear_matches, find_candidates
 
-METRICS, CHANGES = ("find_service", "read_metric"), ("search_deployments", "search_changes", "read_change", "explain_deployment")
+METRICS, CHANGES = ("find_service", "read_metric", "search_alarms"), ("search_deployments", "search_changes", "read_change", "explain_deployment")
 INVESTIGATORS_TOOLS = (*METRICS, *CHANGES, "read_file", "take_snapshot")
 CONCLUDE = "conclude"
 OWN_ANSWERS = 4     # how many useful tool answers of its own the investigator needs, besides the map
@@ -104,10 +104,12 @@ class Agent:
         answer = self._use("read_ticket", {})
         if answer["status"] != "ok":
             raise RuntimeError(f"The ticket could not be read. {answer['message']}")
-        log, names = [self._entry("read_ticket", {}, answer)], [self.service] if self.service else []
+        log, names, weak = [self._entry("read_ticket", {}, answer)], [self.service] if self.service else [], []
         if not names:
             try:
-                names = [name for name, *_ in find_candidates(self.gateway.context, answer["evidence"][0]["summary"])]
+                ranked = find_candidates(self.gateway.context, answer["evidence"][0]["summary"])
+                names = clear_matches(ranked)
+                weak = [name for name, *_ in ranked if name not in names]
             except Exception as error:  # without a map the investigation is harder, but possible
                 self.say(f"The service names could not be read: {type(error).__name__}")
         for service in names[:MOST_MAPS]:
@@ -125,7 +127,9 @@ class Agent:
             f"Ticket {self.gateway.context.ticket}. The time now is {self.gateway.context.as_of:%Y-%m-%d %H:%M} UTC.", self._previous(),
             "The ticket:\n" + self._evidence(log[0]["evidence"]),
             "The map, only a starting point:\n" + self._evidence(log[-1]["evidence"]) if tried and log[-1]["evidence"] else
-            "There is no map: no service name shares a word with this ticket. Find out which service is meant.",
+            "There is no map, because no service clearly fits this ticket. It may not be about a service at all. If it is an incident, find out which "
+            "service is meant: search_alarms without words shows everything that went off in the hours before the ticket."
+            + (f" Names that share only a common word with the ticket, so probably not meant: {', '.join(weak[:5])}." if weak else ""),
             f"The program chose '{tried[-1]}' only because its name shares words with the ticket. Other names that do: "
             f"{', '.join(others)}. If one of them fits the ticket better, start there with take_snapshot." if tried and others else "",
             "The five questions to answer in the end:\n" + "\n".join(f"- {name}: {text}" for name, text in QUESTIONS.items()),

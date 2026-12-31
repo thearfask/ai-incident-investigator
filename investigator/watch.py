@@ -19,7 +19,7 @@ from .agent import Stopped, investigate
 from .gateway import SECRET_FIELDS
 from .model import CHEAPEST, Model, Rehearsal
 from .prompts import SPECIALISTS
-from .snapshot import find_candidates, take_snapshot, TakeSnapshot
+from .snapshot import clear_matches, find_candidates, take_snapshot, TakeSnapshot
 from .sources import HttpClient, Phabricator
 from .storage import open_store
 from .tools import Context, NoArguments, read_ticket
@@ -339,7 +339,7 @@ def snapshot(ticket, as_of, service=None, say=lambda text: None, folder=SNAPSHOT
     text = read_ticket(context, NoArguments())[0].summary
     say("Finding out which service it is about")
     candidates = find_candidates(context, text)
-    service = service or (candidates[0][0] if candidates else None)
+    service = service or next(iter(clear_matches(candidates)), None)
     found = []
     if service:
         say(f"Checking the vital signs of {service}, and what changed. This takes one to two minutes")
